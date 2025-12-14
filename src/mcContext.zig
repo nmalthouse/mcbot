@@ -7,6 +7,8 @@ const Bot = @import("bot.zig").Bot;
 const Reg = @import("data_reg.zig");
 const nbt_zig = @import("nbt.zig");
 const config = @import("config");
+const graph = @import("graph");
+const StringStorage = graph.StringStorage;
 
 pub fn RingBuf(comptime n: usize, comptime T: type) type {
     return struct {
@@ -43,19 +45,21 @@ pub const Poi = struct {
 
     //If this is slow to search use an octree or something
     crafting_tables: std.ArrayList(vector.V3i),
+    alloc: std.mem.Allocator,
     dim: i32,
     mutex: std.Thread.Mutex = .{},
 
     pub fn init(alloc: std.mem.Allocator, dim: i32) @This() {
         return .{
             .dim = dim,
-            .crafting_tables = std.ArrayList(vector.V3i).init(alloc),
+            .alloc = alloc,
+            .crafting_tables = .{},
         };
     }
 
     pub fn putNew(self: *Self, pos: vector.V3i) !void {
         self.mutex.lock();
-        try self.crafting_tables.append(pos);
+        try self.crafting_tables.append(self.alloc, pos);
         self.mutex.unlock();
     }
 
@@ -99,7 +103,7 @@ pub const Poi = struct {
 
     pub fn deinit(self: *Self) void {
         self.mutex.lock();
-        self.crafting_tables.deinit();
+        self.crafting_tables.deinit(self.alloc);
     }
 };
 
@@ -122,6 +126,7 @@ pub const McWorld = struct {
     pub const Dimension = struct {
         chunk_data: mc.ChunkMap,
         info: McWorld.DimInfo,
+        alloc: std.mem.Allocator,
         sign_waypoints: std.StringHashMap(std.ArrayList(Waypoint)),
         sign_waypoints_mutex: std.Thread.Mutex = .{},
         /// Poi has its own mutex
@@ -133,22 +138,25 @@ pub const McWorld = struct {
                 .sign_waypoints = std.StringHashMap(std.ArrayList(Waypoint)).init(alloc),
                 .poi = Poi.init(alloc, dim_info.id),
                 .info = dim_info,
+                .alloc = alloc,
             };
         }
 
-        pub fn deinit(self: *Dimension, alloc: std.mem.Allocator) void {
+        pub fn deinit(self: *Dimension) void {
             self.poi.deinit();
             self.chunk_data.deinit();
             var kit = self.sign_waypoints.iterator();
             while (kit.next()) |key| {
-                alloc.free(key.key_ptr.*);
-                key.value_ptr.deinit();
+                self.alloc.free(key.key_ptr.*);
+                key.value_ptr.deinit(self.alloc);
             }
             self.sign_waypoints.deinit();
         }
     };
     //Only used for time, organize the mutex please
     modify_mutex: std.Thread.Mutex = .{},
+
+    str_store: StringStorage,
 
     ///All api calls to chunk_data are locked internally
     //chunk_data: mc.ChunkMap, //TODO support dimensions
@@ -171,7 +179,7 @@ pub const McWorld = struct {
     /// Bot's have their own mutex, modifying the bots hash_map after init may cause issues
     bot_threads: [config.MAX_BOTS]?BotThread = [_]?BotThread{null} ** config.MAX_BOTS,
     bots: std.AutoHashMap(i32, u32), //Maps fd's to bot index_ids
-    reg: *const Reg.DataReg,
+    reg: Reg.DataReg,
 
     //TODO what does this do again?
     packet_cache: struct {
@@ -181,17 +189,22 @@ pub const McWorld = struct {
     has_tag_table: bool = false,
     tag_table: mc.TagRegistry,
 
-    pub fn init(alloc: std.mem.Allocator, reg: *const Reg.DataReg) Self {
-        return Self{
+    pub fn init(alloc: std.mem.Allocator) !*Self {
+        const self = try alloc.create(@This());
+        self.str_store = try .init(alloc);
+        self.* = .{
+            .str_store = self.str_store,
             .alloc = alloc,
             .dimension_map = std.StringHashMap(DimInfo).init(alloc),
             .dimensions = std.AutoHashMap(i32, Dimension).init(alloc),
-            .reg = reg,
+            .reg = try .init(alloc, Proto.minecraftVersion, &self.str_store),
             .packet_cache = .{},
             .entities = std.AutoHashMap(i32, Entity).init(alloc),
             .bots = std.AutoHashMap(i32, u32).init(alloc),
-            .tag_table = mc.TagRegistry.init(alloc),
+            .tag_table = mc.TagRegistry.init(alloc, &self.str_store),
         };
+        try self.reg.addUserItemCategories(std.fs.cwd(), "item_sort.json");
+        return self;
     }
 
     pub fn deinit(self: *Self) void {
@@ -209,13 +222,15 @@ pub const McWorld = struct {
         }
         var d_it = self.dimensions.iterator();
         while (d_it.next()) |dd| {
-            dd.value_ptr.deinit(self.alloc);
+            dd.value_ptr.deinit();
         }
         self.dimensions.deinit();
         self.dimension_map.deinit();
         self.entities.deinit();
         self.bots.deinit();
         self.tag_table.deinit();
+        self.reg.deinit();
+        self.str_store.deinit();
     }
 
     pub fn addBot(self: *Self, bot: Bot, index_id: u32) !void {
@@ -261,11 +276,11 @@ pub const McWorld = struct {
         if (gpr.found_existing) {
             self.alloc.free(gpr.key_ptr.*);
             gpr.key_ptr.* = name;
-            try gpr.value_ptr.append(waypoint);
+            try gpr.value_ptr.append(self.alloc, waypoint);
             log.warn("Adding second waypoint: {s}", .{name});
         } else {
-            var new_list = std.ArrayList(Waypoint).init(self.alloc);
-            try new_list.append(waypoint);
+            var new_list = std.ArrayList(Waypoint){};
+            try new_list.append(self.alloc, waypoint);
             gpr.value_ptr.* = new_list;
         }
     }
@@ -350,13 +365,13 @@ pub const McWorld = struct {
         self.entities_mutex.lock();
         defer self.entities_mutex.unlock();
 
-        var remove_list = std.ArrayList(i32).init(self.alloc);
-        defer remove_list.deinit();
+        var remove_list = std.ArrayList(i32){};
+        defer remove_list.deinit(self.alloc);
         var ent_it = self.entities.iterator();
         while (ent_it.next()) |ent| {
             ent.value_ptr.owners.unset(bot_index);
             if (ent.value_ptr.owners.mask == 0) {
-                try remove_list.append(ent.key_ptr.*);
+                try remove_list.append(self.alloc, ent.key_ptr.*);
                 //self.entities.remove(ent_id)
             }
         }

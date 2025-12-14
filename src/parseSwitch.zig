@@ -26,23 +26,26 @@ pub fn parseSwitch(alloc: std.mem.Allocator, bot1: *Bot, packet_buf: []const u8,
     bot1.modify_mutex.lock();
     defer bot1.modify_mutex.unlock();
 
-    var fbs_ = blk: {
-        var fbs = mc.fbsT{ .buffer = packet_buf, .pos = 0 };
-        _ = mc.readVarInt(fbs.reader()); //Discard the packet length
+    var reader = blk: {
+        var fixed: std.Io.Reader = .fixed(packet_buf);
+        //var fbs = mc.fbsT{ .buffer = packet_buf, .pos = 0 };
+        _ = mc.readVarInt(&fixed); //Discard the packet length
         if (bot1.compression_threshold > -1) {
-            const comp_len = mc.readVarInt(fbs.reader());
+            const comp_len = mc.readVarInt(&fixed);
             if (comp_len == 0)
-                break :blk fbs;
+                break :blk fixed;
 
-            var zlib_stream = std.compress.zlib.decompressor(fbs.reader());
-            const ubuf = try zlib_stream.reader().readAllAlloc(arena_alloc, std.math.maxInt(usize));
-            break :blk mc.fbsT{ .buffer = ubuf, .pos = 0 };
+            var aw: std.Io.Writer.Allocating = .init(arena_alloc);
+            var decompress: std.compress.flate.Decompress = .init(&fixed, .zlib, &.{});
+            _ = try decompress.reader.streamRemaining(&aw.writer);
+
+            break :blk std.Io.Reader.fixed(try aw.toOwnedSlice());
         } else {
-            break :blk fbs;
+            break :blk fixed;
         }
     };
 
-    var parse = mc.parseT.init(fbs_.reader(), arena_alloc);
+    var parse = mc.PacketParseCtx.init(&reader, arena_alloc);
 
     const pid = parse.varInt();
 
@@ -51,7 +54,14 @@ pub fn parseSwitch(alloc: std.mem.Allocator, bot1: *Bot, packet_buf: []const u8,
 
     const server_stream = std.net.Stream{ .handle = bot1.fd };
 
-    var pctx = mc.PacketCtx{ .packet = try mc.Packet.init(arena_alloc, bot1.compression_threshold), .server = server_stream.writer(), .mutex = &bot1.fd_mutex };
+    var write_buf: [4096]u8 = undefined;
+    var writer = server_stream.writer(&write_buf);
+
+    var pctx = mc.PacketCtx{
+        .packet = try mc.Packet.init(arena_alloc, bot1.compression_threshold),
+        .server = &writer.interface,
+        .mutex = &bot1.fd_mutex,
+    };
 
     if (bot1.connection_state != .play)
         return error.invalidConnectionState;
@@ -148,11 +158,8 @@ pub fn parseSwitch(alloc: std.mem.Allocator, bot1: *Bot, packet_buf: []const u8,
             const pos = parse.position();
             const btype = parse.varInt();
             _ = btype;
-            const tr = nbt_zig.TrackingReader(@TypeOf(parse.reader));
-            var tracker = tr.init(arena_alloc, parse.reader);
-            defer tracker.deinit();
 
-            const nbt_data = nbt_zig.parse(arena_alloc, tracker.reader(), .{ .is_networked_root = true }) catch null;
+            const nbt_data = nbt_zig.parse(arena_alloc, parse.reader, .{ .is_networked_root = true }) catch null;
             if (nbt_data) |nbt| {
                 try world.putBlockEntity(bot1.dimension_id, pos, nbt.entry, arena_alloc);
             }
@@ -230,78 +237,74 @@ pub fn parseSwitch(alloc: std.mem.Allocator, bot1: *Bot, packet_buf: []const u8,
             const nbt_data = try nbt_zig.parseAsCompoundEntry(arena_alloc, parse.reader, true);
             _ = nbt_data;
             const data_size = parse.varInt();
-            var raw_chunk = std.ArrayList(u8).init(alloc);
-            defer raw_chunk.deinit();
-            try raw_chunk.resize(@as(usize, @intCast(data_size)));
-            try parse.reader.readNoEof(raw_chunk.items);
+            const raw_chunk = try parse.reader.readAlloc(arena_alloc, @as(usize, @intCast(data_size)));
 
             var chunk = try mc.Chunk.init(alloc, dim.info.section_count);
             chunk.owners.set(bot1.index_id);
             var chunk_i: u32 = 0;
-            var chunk_fbs = std.io.FixedBufferStream([]const u8){ .buffer = raw_chunk.items, .pos = 0 };
-            const cr = chunk_fbs.reader();
+            var cr: std.Io.Reader = .fixed(raw_chunk);
             while (chunk_i < dim.info.section_count) : (chunk_i += 1) {
-                const block_count = try cr.readInt(i16, .big);
+                const block_count = try cr.takeInt(i16, .big);
                 const chunk_section = &chunk.sections.items[chunk_i];
 
                 { //BLOCK STATES palated container
-                    const bp_entry = try cr.readInt(u8, .big);
+                    const bp_entry = try cr.takeInt(u8, .big);
                     if (bp_entry > 15) {
                         std.debug.print("IMPOSSIBLE BPE {d} [{d},{d}, {d}]\n", .{ bp_entry, cx, @as(i64, @intCast(chunk_i * 16)) - 64, cy });
                         std.debug.print("Info block_count {d}\n", .{block_count});
-                        chunk.deinit();
+                        chunk.deinit(alloc);
                         return;
                     }
                     {
                         chunk_section.bits_per_entry = bp_entry;
                         chunk_section.palatte_t = if (bp_entry > 8) .direct else .map;
                         switch (bp_entry) {
-                            0 => try chunk_section.mapping.append(@as(mc.BLOCK_ID_INT, @intCast(mc.readVarInt(cr)))),
+                            0 => try chunk_section.mapping.append(alloc, @as(mc.BLOCK_ID_INT, @intCast(mc.readVarInt(&cr)))),
                             4...8 => {
-                                const num_pal_entry = mc.readVarInt(cr);
+                                const num_pal_entry = mc.readVarInt(&cr);
 
                                 var i: u32 = 0;
                                 while (i < num_pal_entry) : (i += 1) {
-                                    const mapping = mc.readVarInt(cr);
+                                    const mapping = mc.readVarInt(&cr);
                                     if (mapping > std.math.maxInt(mc.BLOCK_ID_INT)) {
                                         std.debug.print("CORRUPT BLOCK\n", .{});
-                                        chunk.deinit();
+                                        chunk.deinit(alloc);
                                         return;
                                     } else {
-                                        try chunk_section.mapping.append(@as(mc.BLOCK_ID_INT, @intCast(mapping)));
+                                        try chunk_section.mapping.append(alloc, @as(mc.BLOCK_ID_INT, @intCast(mapping)));
                                     }
                                 }
                             },
                             else => {}, // Direct indexing
                         }
 
-                        const num_longs = mc.readVarInt(cr);
+                        const num_longs = mc.readVarInt(&cr);
                         var j: u32 = 0;
 
                         while (j < num_longs) : (j += 1) {
-                            const d = try cr.readInt(u64, .big);
-                            try chunk_section.data.append(d);
+                            const d = try cr.takeInt(u64, .big);
+                            try chunk_section.data.append(alloc, d);
                         }
                     }
                 }
                 { //BIOME palated container
-                    const bp_entry = try cr.readInt(u8, .big);
+                    const bp_entry = try cr.takeInt(u8, .big);
                     {
                         if (bp_entry == 0) {
-                            const id = mc.readVarInt(cr);
+                            const id = mc.readVarInt(&cr);
                             _ = id;
                         } else {
-                            const num_pal_entry = mc.readVarInt(cr);
+                            const num_pal_entry = mc.readVarInt(&cr);
                             var i: u32 = 0;
                             while (i < num_pal_entry) : (i += 1) {
-                                const mapping = mc.readVarInt(cr);
+                                const mapping = mc.readVarInt(&cr);
                                 _ = mapping;
                                 //try chunk_section.mapping.append(@intCast(mc.BLOCK_ID_INT, mapping));
                             }
                         }
 
-                        const num_longs = @as(u32, @intCast(mc.readVarInt(cr)));
-                        try cr.skipBytes(num_longs * @sizeOf(u64), .{});
+                        const num_longs = @as(u32, @intCast(mc.readVarInt(&cr)));
+                        cr.toss(num_longs * @sizeOf(u64));
                     }
                 }
 
@@ -403,12 +406,12 @@ pub fn parseSwitch(alloc: std.mem.Allocator, bot1: *Bot, packet_buf: []const u8,
         },
         .death_combat_event => {
             const d = try CB.Type_packet_death_combat_event.parse(&parse);
-            log.warn("Combat death, id: {d}, msg: {s}", .{ d.playerId, d.message });
+            log.warn("Combat death, id: {d}, msg: {s}", .{ d.playerId, d.message.string });
             try pctx.clientCommand(0);
         },
         .kick_disconnect => {
             const d = try CB.Type_packet_kick_disconnect.parse(&parse);
-            log.warn("Disconnected. Reason:  {s}", .{d.reason});
+            log.warn("Disconnected. Reason:  {s}", .{d.reason.string});
         },
         .held_item_slot => {
             const d = try CB.Type_packet_held_item_slot.parse(&parse);
@@ -515,9 +518,9 @@ pub fn parseSwitch(alloc: std.mem.Allocator, bot1: *Bot, packet_buf: []const u8,
                             const ident = try parse.string(null);
                             const num_ids = parse.varInt();
 
-                            var ids = std.ArrayList(u32).init(alloc);
-                            defer ids.deinit();
-                            try ids.resize(@as(usize, @intCast(num_ids)));
+                            var ids = std.ArrayList(u32){};
+                            defer ids.deinit(alloc);
+                            try ids.resize(alloc, @as(usize, @intCast(num_ids)));
                             var ni: u32 = 0;
                             while (ni < num_ids) : (ni += 1)
                                 ids.items[ni] = @as(u32, @intCast(parse.varInt()));

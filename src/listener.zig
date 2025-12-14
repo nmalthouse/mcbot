@@ -3,6 +3,9 @@ const Proto = @import("protocol.zig");
 pub const nbt_zig = @import("nbt.zig");
 const dreg = @import("data_reg.zig");
 
+const graph = @import("graph");
+const StringStorage = graph.StringStorage;
+
 const vector = @import("vector.zig");
 const V3f = vector.V3f;
 const V3i = vector.V3i;
@@ -40,13 +43,14 @@ pub const Slot = struct {
     }
 };
 pub const fbsT = std.io.FixedBufferStream([]const u8);
-pub const parseT = packetParseCtx(fbsT.Reader);
 pub const ParseError = error{
     OutOfMemory,
     EndOfStream,
     InvalidNbt,
     StringExceedsMaxLen,
     StreamTooLong,
+    ReadFailed,
+    WriteFailed,
 } || fbsT.ReadError;
 
 ///When manually parsing a packet rather than using generated, annotate with this.
@@ -91,7 +95,7 @@ pub const PacketCtx = struct {
     };
 
     packet: Packet,
-    server: Serv,
+    server: *std.io.Writer,
     mutex: *std.Thread.Mutex,
 
     pub fn sendAuto(
@@ -333,13 +337,13 @@ pub fn getBitMask(num_bits: usize) u64 {
 pub const Packet = struct {
     const Self = @This();
 
-    buffer: std.ArrayList(u8),
+    buffer: std.array_list.Managed(u8),
     comp_thresh: i32 = -1,
 
     pub fn init(alloc: std.mem.Allocator, comp_thresh: i32) !Self {
         const ret = Self{
             .comp_thresh = comp_thresh,
-            .buffer = std.ArrayList(u8).init(alloc),
+            .buffer = .init(alloc),
         };
 
         return ret;
@@ -466,16 +470,18 @@ pub const Packet = struct {
         _ = try self.buffer.writer().writeInt(i64, val, .big);
     }
 
-    pub fn writeToServer(self: *Self, server: std.net.Stream.Writer, mutex: *std.Thread.Mutex) !void {
+    pub fn writeToServer(self: *Self, writer: *std.Io.Writer, mutex: *std.Thread.Mutex) !void {
         mutex.lock();
         defer mutex.unlock();
         const comp_enable = (self.comp_thresh > -1);
         var len = toVarInt(@as(i32, @intCast(self.buffer.items.len)) + @as(i32, if (comp_enable) 1 else 0));
-        _ = try server.write(len.getSlice());
+        _ = try writer.write(len.getSlice());
         if (comp_enable)
-            _ = try server.writeByte(0);
+            _ = try writer.writeByte(0);
 
-        _ = try server.write(self.buffer.items[0..]);
+        _ = try writer.write(self.buffer.items[0..]);
+
+        try writer.flush();
     }
 };
 
@@ -611,7 +617,7 @@ pub const AutoParse = struct {
             enum_fields[i] = .{ .name = it.name, .value = i };
         }
         return @Type(std.builtin.Type{
-            .Enum = .{
+            .@"enum" = .{
                 .tag_type = usize,
                 .fields = &enum_fields,
                 .is_exhaustive = true,
@@ -638,16 +644,17 @@ pub const AutoParse = struct {
     pub fn parseType(comptime parse_items: []const ParseItem) parseTypeReturnType {
         var struct_fields: [parse_items.len]std.builtin.Type.StructField = undefined;
         for (parse_items, 0..) |item, i| {
+            const T = TypeList[@intFromEnum(item.type_)].Type;
             struct_fields[i] = .{
                 .name = item.name,
-                .type = TypeList[@intFromEnum(item.type_)].Type,
+                .type = T,
                 .is_comptime = false,
-                .default_value = null,
-                .alignment = 0,
+                .default_value_ptr = null,
+                .alignment = @alignOf(T),
             };
         }
         return .{ .t = @Type(std.builtin.Type{
-            .Struct = .{
+            .@"struct" = .{
                 .layout = .auto,
                 .backing_integer = null,
                 .fields = &struct_fields,
@@ -660,254 +667,251 @@ pub const AutoParse = struct {
 
 ///This structure makes no attempt to keep track of memory it allocates, as much of what is parsed is garbage
 ///use an arena allocator and copy over values that you need
-pub fn packetParseCtx(comptime readerT: type) type {
-    return struct {
-        const Self = @This();
-        const Reader = readerT;
+pub const PacketParseCtx = struct {
+    const Self = @This();
 
-        pub fn init(reader: readerT, alloc: std.mem.Allocator) Self {
-            return .{
-                .alloc = alloc,
-                .reader = reader,
-            };
-        }
+    pub fn init(reader: *std.Io.Reader, alloc: std.mem.Allocator) Self {
+        return .{
+            .alloc = alloc,
+            .reader = reader,
+        };
+    }
 
-        pub fn float(self: *Self, comptime fT: type) fT {
-            if (fT == f32) {
-                return @as(f32, @bitCast(self.int(u32)));
-            }
-            if (fT == f64) {
-                return @as(f64, @bitCast(self.int(u64)));
-            }
-            @compileError("Float type not supported");
+    pub fn float(self: *Self, comptime fT: type) fT {
+        if (fT == f32) {
+            return @as(f32, @bitCast(self.int(u32)));
         }
+        if (fT == f64) {
+            return @as(f64, @bitCast(self.int(u64)));
+        }
+        @compileError("Float type not supported");
+    }
 
-        pub fn chunk_position(self: *Self) vector.V3i {
-            const pos = self.int(i64);
-            return .{
-                .x = @as(i32, @intCast(pos >> 42)),
-                .y = @as(i32, @intCast(pos << 44 >> 44)),
-                .z = @as(i32, @intCast(pos << 22 >> 42)),
-            };
-        }
+    pub fn chunk_position(self: *Self) vector.V3i {
+        const pos = self.int(i64);
+        return .{
+            .x = @as(i32, @intCast(pos >> 42)),
+            .y = @as(i32, @intCast(pos << 44 >> 44)),
+            .z = @as(i32, @intCast(pos << 22 >> 42)),
+        };
+    }
 
-        pub fn position(self: *Self) vector.V3i {
-            const pos = self.int(i64);
-            return .{
-                .x = @as(i32, @intCast(pos >> 38)),
-                .y = @as(i32, @intCast(pos << 52 >> 52)),
-                .z = @as(i32, @intCast(pos << 26 >> 38)),
-            };
-        }
-        pub const parse_position = Proto.Type_position.parse;
+    pub fn position(self: *Self) vector.V3i {
+        const pos = self.int(i64);
+        return .{
+            .x = @as(i32, @intCast(pos >> 38)),
+            .y = @as(i32, @intCast(pos << 52 >> 52)),
+            .z = @as(i32, @intCast(pos << 26 >> 38)),
+        };
+    }
+    pub const parse_position = Proto.Type_position.parse;
 
-        pub fn v3f(self: *Self) V3f {
-            return .{
-                .x = self.float(f64),
-                .y = self.float(f64),
-                .z = self.float(f64),
-            };
-        }
+    pub fn v3f(self: *Self) V3f {
+        return .{
+            .x = self.float(f64),
+            .y = self.float(f64),
+            .z = self.float(f64),
+        };
+    }
 
-        pub fn int(self: *Self, comptime intT: type) intT {
-            return self.reader.readInt(intT, .big) catch unreachable;
-        }
+    pub fn int(self: *Self, comptime intT: type) intT {
+        return self.reader.takeInt(intT, .big) catch unreachable;
+    }
 
-        pub fn string(self: *Self, max_len: ?usize) ParseError![]const u8 {
-            const len = @as(u32, @intCast(readVarInt(self.reader)));
-            if (max_len) |l|
-                if (len > l) return error.StringExceedsMaxLen;
-            const slice = try self.alloc.alloc(u8, len);
-            try self.reader.readNoEof(slice);
-            return slice;
-        }
+    pub fn string(self: *Self, max_len: ?usize) ParseError![]const u8 {
+        const len = @as(u32, @intCast(readVarInt(self.reader)));
+        if (max_len) |l|
+            if (len > l) return error.StringExceedsMaxLen;
+        const slice = try self.alloc.alloc(u8, len);
+        var wr: std.Io.Writer = .fixed(slice);
+        try self.reader.streamExact(&wr, len);
+        return slice;
+    }
 
-        pub fn parse_void(_: *Self) ParseError!void {}
+    pub fn parse_void(_: *Self) ParseError!void {}
 
-        pub fn parse_string(self: *Self) ParseError![]const u8 {
-            return try self.string(null);
-        }
+    pub fn parse_string(self: *Self) ParseError![]const u8 {
+        return try self.string(null);
+    }
 
-        pub fn parse_bool(self: *Self) ParseError!bool {
-            return self.int(u8) == 1;
-        }
+    pub fn parse_bool(self: *Self) ParseError!bool {
+        return self.int(u8) == 1;
+    }
 
-        pub fn parse_restBuffer(self: *Self) ParseError![]const u8 {
-            return try self.reader.readAllAlloc(self.alloc, std.math.maxInt(usize));
-        }
+    pub fn parse_restBuffer(self: *Self) ParseError![]const u8 {
+        return try self.reader.allocRemaining(self.alloc, .unlimited);
+    }
 
-        pub fn parse_i16(self: *Self) ParseError!i16 {
-            return self.int(i16);
-        }
-        pub fn parse_i32(self: *Self) ParseError!i32 {
-            return self.int(i32);
-        }
+    pub fn parse_i16(self: *Self) ParseError!i16 {
+        return self.int(i16);
+    }
+    pub fn parse_i32(self: *Self) ParseError!i32 {
+        return self.int(i32);
+    }
 
-        pub fn parse_i64(self: *Self) ParseError!i64 {
-            return self.int(i64);
-        }
+    pub fn parse_i64(self: *Self) ParseError!i64 {
+        return self.int(i64);
+    }
 
-        pub fn parse_f64(self: *Self) ParseError!f64 {
-            return self.float(f64);
-        }
-        pub fn parse_f32(self: *Self) ParseError!f32 {
-            return self.float(f32);
-        }
+    pub fn parse_f64(self: *Self) ParseError!f64 {
+        return self.float(f64);
+    }
+    pub fn parse_f32(self: *Self) ParseError!f32 {
+        return self.float(f32);
+    }
 
-        pub fn parse_i8(self: *Self) ParseError!i8 {
-            return self.int(i8);
-        }
+    pub fn parse_i8(self: *Self) ParseError!i8 {
+        return self.int(i8);
+    }
 
-        pub fn parse_u8(self: *Self) ParseError!u8 {
-            return self.int(u8);
-        }
+    pub fn parse_u8(self: *Self) ParseError!u8 {
+        return self.int(u8);
+    }
 
-        pub fn parse_u64(self: *Self) ParseError!u64 {
-            return self.int(u64);
-        }
+    pub fn parse_u64(self: *Self) ParseError!u64 {
+        return self.int(u64);
+    }
 
-        pub fn parse_u32(self: *Self) ParseError!u32 {
-            return self.int(u32);
-        }
+    pub fn parse_u32(self: *Self) ParseError!u32 {
+        return self.int(u32);
+    }
 
-        pub fn parse_UUID(self: *Self) ParseError!u128 {
-            return self.int(u128);
-        }
+    pub fn parse_UUID(self: *Self) ParseError!u128 {
+        return self.int(u128);
+    }
 
-        pub fn parse_varint(self: *Self) ParseError!i32 {
-            return self.varInt();
-        }
+    pub fn parse_varint(self: *Self) ParseError!i32 {
+        return self.varInt();
+    }
 
-        //TODO currently in 1.21.3 protocol.json there is an extra field,(numberOfOverrides) optvarint that shouldn't be there
-        //this not parsing anything breaks the following packets but ensures Type_Slot is parsed correctly
-        //entity metadata
-        //packet_recipe_book_add
-        //An issue should probably be filed assuming I am correct
-        pub fn parse_optvarint(self: *Self) ParseError!i32 {
-            _ = self;
-            return 0;
-        }
+    //TODO currently in 1.21.3 protocol.json there is an extra field,(numberOfOverrides) optvarint that shouldn't be there
+    //this not parsing anything breaks the following packets but ensures Type_Slot is parsed correctly
+    //entity metadata
+    //packet_recipe_book_add
+    //An issue should probably be filed assuming I am correct
+    pub fn parse_optvarint(self: *Self) ParseError!i32 {
+        _ = self;
+        return 0;
+    }
 
-        pub fn boolean(self: *Self) bool {
-            return (self.int(u8) == 1);
-        }
+    pub fn boolean(self: *Self) bool {
+        return (self.int(u8) == 1);
+    }
 
-        pub fn varInt(self: *Self) i32 {
-            return readVarInt(self.reader);
-        }
+    pub fn varInt(self: *Self) i32 {
+        return readVarInt(self.reader);
+    }
 
-        pub fn varLong(self: *Self) i64 {
-            return readVarLong(self.reader);
-        }
+    pub fn varLong(self: *Self) i64 {
+        return readVarLong(self.reader);
+    }
 
-        pub fn blockEntity(self: *Self) BlockEntityP {
-            annotateManualParse("1.21.3");
-            const pxz = self.int(u8);
-            const y = self.int(i16);
-            const btype = self.varInt();
-            const tr = nbt_zig.TrackingReader(@TypeOf(self.reader));
-            var tracker = tr.init(self.alloc, self.reader);
-            const nbt = nbt_zig.parse(self.alloc, tracker.reader(), .{ .is_networked_root = true }) catch unreachable;
-            return BlockEntityP{
-                .rel_x = @intCast(pxz >> 4),
-                .rel_z = @intCast(pxz & 0xf),
-                .abs_y = y,
-                .type = btype,
-                .nbt = nbt.entry,
-            };
-        }
+    pub fn blockEntity(self: *Self) BlockEntityP {
+        annotateManualParse("1.21.3");
+        const pxz = self.int(u8);
+        const y = self.int(i16);
+        const btype = self.varInt();
 
-        pub fn parse_anonymousNbt(self: *Self) ParseError!nbt_zig.Entry {
-            const nbt_data = try nbt_zig.parseAnonCompound(self.alloc, self.reader, true);
-            return nbt_data;
-        }
+        const nbt = nbt_zig.parse(self.alloc, self.reader, .{ .is_networked_root = true }) catch unreachable;
+        return BlockEntityP{
+            .rel_x = @intCast(pxz >> 4),
+            .rel_z = @intCast(pxz & 0xf),
+            .abs_y = y,
+            .type = btype,
+            .nbt = nbt.entry,
+        };
+    }
 
-        //TODO pretty sure this is wrong
-        pub fn parse_anonOptionalNbt(self: *Self) ParseError!?nbt_zig.Entry {
-            const nbt_data = nbt_zig.parseAsCompoundEntry(self.alloc, self.reader, true) catch return null;
-            return nbt_data;
-        }
+    pub fn parse_anonymousNbt(self: *Self) ParseError!nbt_zig.Entry {
+        const nbt_data = try nbt_zig.parseAnonCompound(self.alloc, self.reader, true);
+        return nbt_data;
+    }
 
-        pub fn parse_nbt(self: *Self) ParseError!nbt_zig.EntryWithName {
-            const nbt = try nbt_zig.parse(self.alloc, self.reader);
+    //TODO pretty sure this is wrong
+    pub fn parse_anonOptionalNbt(self: *Self) ParseError!?nbt_zig.Entry {
+        const nbt_data = nbt_zig.parseAsCompoundEntry(self.alloc, self.reader, true) catch return null;
+        return nbt_data;
+    }
+
+    pub fn parse_nbt(self: *Self) ParseError!nbt_zig.EntryWithName {
+        const nbt = try nbt_zig.parse(self.alloc, self.reader);
+        return nbt;
+    }
+
+    pub fn parse_optionalNbt(self: *Self) ParseError!?nbt_zig.EntryWithName {
+        const tr = nbt_zig.TrackingReader(@TypeOf(self.reader));
+        var tracker = tr.init(self.alloc, self.reader);
+
+        const nbt = try nbt_zig.parse(self.alloc, tracker.reader());
+        if (tracker.buffer.items.len > 1) {
             return nbt;
         }
+        return null;
+    }
 
-        pub fn parse_optionalNbt(self: *Self) ParseError!?nbt_zig.EntryWithName {
-            const tr = nbt_zig.TrackingReader(@TypeOf(self.reader));
-            var tracker = tr.init(self.alloc, self.reader);
+    pub fn parse_SpawnInfo(self: *Self) ParseError!Proto.Play_Clientbound.packets.Type_SpawnInfo {
+        return try Proto.Play_Clientbound.packets.Type_SpawnInfo.parse(self);
+    }
 
-            const nbt = try nbt_zig.parse(self.alloc, tracker.reader());
-            if (tracker.buffer.items.len > 1) {
-                return nbt;
-            }
-            return null;
+    pub fn parse_ContainerID(self: *Self) ParseError!i32 {
+        annotateManualParse("1.21.3");
+        return self.varInt();
+    }
+
+    pub fn auto(self: *Self, comptime p_type: AutoParse.parseTypeReturnType) p_type.t {
+        const r = self.reader;
+        var ret: p_type.t = undefined;
+        const info = @typeInfo(p_type.t).@"struct".fields;
+        inline for (p_type.list, 0..) |item, i| {
+            @field(ret, info[i].name) = blk: {
+                switch (item.type_) {
+                    .long, .byte, .ubyte, .short, .ushort, .int, .uuid => {
+                        break :blk self.reader.takeInt(info[i].type, .big) catch unreachable;
+                    },
+                    .boolean => break :blk (r.takeInt(u8, .big) catch unreachable == 0x1),
+                    .string, .chat, .identifier => break :blk self.string(null) catch unreachable,
+                    .float, .double => break :blk self.float(info[i].type),
+                    .varInt => break :blk readVarInt(r),
+                    .position => break :blk self.position,
+                    .V3f => break :blk self.v3f(),
+                    .angle => break :blk @as(f32, @floatFromInt(self.int(u8))) / (256.0 / 360.0),
+                    .shortV3i => {
+                        break :blk .{
+                            .x = self.int(i16),
+                            .y = self.int(i16),
+                            .z = self.int(i16),
+                        };
+                    },
+
+                    .stringList => {
+                        const len = readVarInt(r);
+                        var strs = self.alloc.alloc([]const u8, @as(u32, @intCast(len))) catch unreachable;
+                        var n: u32 = 0;
+                        while (n < len) : (n += 1) {
+                            strs[n] = self.string(null) catch unreachable;
+                        }
+                        break :blk strs;
+                    },
+                    .nbtTag => {
+                        const nbt = nbt_zig.parse(self.alloc, r) catch unreachable;
+                        _ = nbt;
+                        break :blk 0;
+                    },
+                    else => {
+                        std.debug.print("{}\n", .{item.type_});
+                        @compileError("Type not supported");
+                    },
+                }
+            };
         }
+        return ret;
+    }
 
-        pub fn parse_SpawnInfo(self: *Self) ParseError!Proto.Play_Clientbound.packets.Type_SpawnInfo {
-            return try Proto.Play_Clientbound.packets.Type_SpawnInfo.parse(self);
-        }
+    reader: *std.Io.Reader,
+    alloc: std.mem.Allocator,
+};
 
-        pub fn parse_ContainerID(self: *Self) ParseError!i32 {
-            annotateManualParse("1.21.3");
-            return self.varInt();
-        }
-
-        pub fn auto(self: *Self, comptime p_type: AutoParse.parseTypeReturnType) p_type.t {
-            const r = self.reader;
-            var ret: p_type.t = undefined;
-            const info = @typeInfo(p_type.t).Struct.fields;
-            inline for (p_type.list, 0..) |item, i| {
-                @field(ret, info[i].name) = blk: {
-                    switch (item.type_) {
-                        .long, .byte, .ubyte, .short, .ushort, .int, .uuid => {
-                            break :blk self.reader.readInt(info[i].type, .big) catch unreachable;
-                        },
-                        .boolean => break :blk (r.readInt(u8, .big) catch unreachable == 0x1),
-                        .string, .chat, .identifier => break :blk self.string(null) catch unreachable,
-                        .float, .double => break :blk self.float(info[i].type),
-                        .varInt => break :blk readVarInt(r),
-                        .position => break :blk self.position,
-                        .V3f => break :blk self.v3f(),
-                        .angle => break :blk @as(f32, @floatFromInt(self.int(u8))) / (256.0 / 360.0),
-                        .shortV3i => {
-                            break :blk .{
-                                .x = self.int(i16),
-                                .y = self.int(i16),
-                                .z = self.int(i16),
-                            };
-                        },
-
-                        .stringList => {
-                            const len = readVarInt(r);
-                            var strs = self.alloc.alloc([]const u8, @as(u32, @intCast(len))) catch unreachable;
-                            var n: u32 = 0;
-                            while (n < len) : (n += 1) {
-                                strs[n] = self.string(null) catch unreachable;
-                            }
-                            break :blk strs;
-                        },
-                        .nbtTag => {
-                            const nbt = nbt_zig.parse(self.alloc, r) catch unreachable;
-                            _ = nbt;
-                            break :blk 0;
-                        },
-                        else => {
-                            std.debug.print("{}\n", .{item.type_});
-                            @compileError("Type not supported");
-                        },
-                    }
-                };
-            }
-            return ret;
-        }
-
-        reader: readerT,
-        alloc: std.mem.Allocator,
-    };
-}
-
-pub fn readVarLong(reader: anytype) i64 {
+pub fn readVarLong(reader: *std.Io.Reader) i64 {
     const CONT: u32 = 0x80;
     const SEG: u32 = 0x7f;
 
@@ -916,7 +920,7 @@ pub fn readVarLong(reader: anytype) i64 {
     var current_byte: u8 = 0;
 
     while (true) {
-        current_byte = reader.readByte() catch unreachable;
+        current_byte = reader.takeByte() catch unreachable;
         value |= @as(u64, @intCast(current_byte & SEG)) << @as(u5, @intCast(pos));
         if ((current_byte & CONT) == 0) break;
         pos += 7;
@@ -926,7 +930,7 @@ pub fn readVarLong(reader: anytype) i64 {
     return @as(i64, @bitCast(value));
 }
 
-pub fn readVarInt(reader: anytype) i32 {
+pub fn readVarInt(reader: *std.Io.Reader) i32 {
     const CONT: u32 = 0x80;
     const SEG: u32 = 0x7f;
 
@@ -935,7 +939,7 @@ pub fn readVarInt(reader: anytype) i32 {
     var current_byte: u8 = 0;
 
     while (true) {
-        current_byte = reader.readByte() catch unreachable;
+        current_byte = reader.takeByte() catch unreachable;
         value |= @as(u32, @intCast(current_byte & SEG)) << @as(u5, @intCast(pos));
         if ((current_byte & CONT) == 0) break;
         pos += 7;
@@ -945,7 +949,7 @@ pub fn readVarInt(reader: anytype) i32 {
     return @as(i32, @bitCast(value));
 }
 
-pub fn readVarIntWithError(reader: anytype) !i32 {
+pub fn readVarIntWithError(reader: *std.Io.Reader) !i32 {
     const CONT: u32 = 0x80;
     const SEG: u32 = 0x7f;
 
@@ -954,7 +958,7 @@ pub fn readVarIntWithError(reader: anytype) !i32 {
     var current_byte: u8 = 0;
 
     while (true) {
-        current_byte = try reader.readByte();
+        current_byte = try reader.takeByte();
         value |= @as(u32, @intCast(current_byte & SEG)) << @as(u5, @intCast(pos));
         if ((current_byte & CONT) == 0) break;
         pos += 7;
@@ -1042,29 +1046,7 @@ test "toVarInt" {
     }
 }
 
-pub const PacketData = struct {
-    const Self = @This();
-
-    buffer: std.ArrayList(u8),
-    msg_type: MsgType = .server,
-
-    pub const MsgType = enum {
-        server,
-        local,
-    };
-
-    pub fn init(alloc: std.mem.Allocator) Self {
-        return Self{ .buffer = std.ArrayList(u8).init(alloc) };
-    }
-
-    pub fn deinit(self: *Self) void {
-        self.buffer.deinit();
-    }
-};
-
-pub const PacketQueueType = Queue(PacketData);
-
-pub fn recvPacket(alloc: std.mem.Allocator, reader: std.net.Stream.Reader, comp_threshold: i32) ![]const u8 {
+pub fn recvPacket(alloc: std.mem.Allocator, reader: *std.Io.Reader, comp_threshold: i32) ![]const u8 {
     const comp_enabled = (comp_threshold > -1);
     const total_len = @as(u32, @intCast(readVarInt(reader)));
 
@@ -1072,20 +1054,24 @@ pub fn recvPacket(alloc: std.mem.Allocator, reader: std.net.Stream.Reader, comp_
     errdefer alloc.free(buf);
     var n: u32 = 0;
     while (n < total_len) : (n += 1) {
-        buf[n] = try reader.readByte();
+        buf[n] = try reader.takeByte();
     }
 
     if (comp_enabled) {
         defer alloc.free(buf);
-        var in_stream = std.io.FixedBufferStream([]const u8){ .buffer = buf, .pos = 0 };
-        const comp_len = readVarInt(in_stream.reader());
+        var in_stream: std.Io.Reader = .fixed(buf);
+        const comp_len = readVarInt(&in_stream);
         if (comp_len == 0) {
-            const ret_buf = try alloc.dupe(u8, buf[in_stream.pos..]);
+            const ret_buf = try alloc.dupe(u8, buf[in_stream.seek..]);
             return ret_buf;
         }
-        var zlib_stream = std.compress.zlib.decompressor(in_stream.reader());
-        const ubuf = try zlib_stream.reader().readAllAlloc(alloc, std.math.maxInt(usize));
-        return ubuf;
+
+        var aw: std.Io.Writer.Allocating = .init(alloc);
+
+        var decompress: std.compress.flate.Decompress = .init(&in_stream, .zlib, &.{});
+        _ = try decompress.reader.streamRemaining(&aw.writer);
+
+        return try aw.toOwnedSlice();
     }
     return buf;
 }
@@ -1097,9 +1083,9 @@ pub const Chunk = struct {
     //owners: std.AutoHashMap(u128, void),
 
     pub fn init(alloc: std.mem.Allocator, section_count: u32) !@This() {
-        var sec = std.ArrayList(ChunkSection).init(alloc);
+        var sec = std.ArrayList(ChunkSection){};
         for (0..section_count) |_| {
-            try sec.append(ChunkSection.init(alloc));
+            try sec.append(alloc, ChunkSection.init());
         }
         return .{
             .sections = sec,
@@ -1108,11 +1094,11 @@ pub const Chunk = struct {
         };
     }
 
-    pub fn deinit(self: *Chunk) void {
+    pub fn deinit(self: *Chunk, alloc: std.mem.Allocator) void {
         for (self.sections.items) |*sec| {
-            sec.deinit();
+            sec.deinit(alloc);
         }
-        self.sections.deinit();
+        self.sections.deinit(alloc);
         //self.owners.deinit();
     }
 };
@@ -1141,7 +1127,7 @@ pub const ChunkMap = struct {
             }
         }
         if (!found)
-            try self.rebuild_notify.append(.{ .x = cx, .y = cz });
+            try self.rebuild_notify.append(self.alloc, .{ .x = cx, .y = cz });
     }
 
     pub fn init(alloc: std.mem.Allocator, num_sections: u32, y_offset: i32) Self {
@@ -1150,7 +1136,7 @@ pub const ChunkMap = struct {
             .y_offset = y_offset,
             .x = XTYPE.init(alloc),
             .alloc = alloc,
-            .rebuild_notify = std.ArrayList(vector.V2i).init(alloc),
+            .rebuild_notify = .{},
         };
     }
 
@@ -1159,12 +1145,12 @@ pub const ChunkMap = struct {
         while (it.next()) |kv| {
             var zit = kv.value_ptr.iterator();
             while (zit.next()) |kv2| {
-                kv2.value_ptr.deinit();
+                kv2.value_ptr.deinit(self.alloc);
             }
             kv.value_ptr.deinit();
         }
 
-        self.rebuild_notify.deinit();
+        self.rebuild_notify.deinit(self.alloc);
         self.x.deinit();
     }
 
@@ -1178,7 +1164,7 @@ pub const ChunkMap = struct {
                 cc.value_ptr.owners.unset(owner_id);
                 if (cc.value_ptr.owners.mask == 0) {
                     try self.addNotify(zw_i.key_ptr.*, cc.key_ptr.*);
-                    cc.value_ptr.deinit();
+                    cc.value_ptr.deinit(self.alloc);
                     _ = zw_i.value_ptr.remove(cc.key_ptr.*);
                 }
             }
@@ -1193,7 +1179,7 @@ pub const ChunkMap = struct {
                 //_ = cc.owners.remove(owner);
                 if (cc.owners.mask == 0) {
                     try self.addNotify(cx, cz);
-                    cc.deinit();
+                    cc.deinit(self.alloc);
                     _ = zw.remove(cz);
                 }
             }
@@ -1310,6 +1296,7 @@ pub const ChunkMap = struct {
         const section = &column.sections.items[@as(u32, @intCast(chunk_pos.y + @divExact(-self.y_offset, 16)))];
 
         try section.setBlock(
+            self,
             @as(u32, @intCast(rel_pos.x)),
             @as(u32, @intCast(rel_pos.y)),
             @as(u32, @intCast(rel_pos.z)),
@@ -1333,7 +1320,7 @@ pub const ChunkMap = struct {
         const rz = @as(u32, @intCast(@mod(pos.z, 16)));
         const ry = @as(u32, @intCast(@mod(pos.y - self.y_offset, 16)));
 
-        try section.setBlock(rx, ry, rz, id);
+        try section.setBlock(self, rx, ry, rz, id);
     }
 
     pub fn insertChunkColumn(self: *Self, cx: i32, cz: i32, chunk: Chunk) !void {
@@ -1349,7 +1336,7 @@ pub const ChunkMap = struct {
 
         const chunk_entry = try zmap.value_ptr.getOrPut(cz);
         if (chunk_entry.found_existing) {
-            chunk_entry.value_ptr.deinit();
+            chunk_entry.value_ptr.deinit(self.alloc);
         }
         chunk_entry.value_ptr.* = chunk;
     }
@@ -1416,8 +1403,8 @@ pub const ChunkSection = struct {
     bits_per_entry: u8,
     palatte_t: enum { direct, map } = .map,
 
-    pub fn init(alloc: std.mem.Allocator) Self {
-        return .{ .mapping = std.ArrayList(BLOCK_ID_INT).init(alloc), .data = std.ArrayList(u64).init(alloc), .bits_per_entry = 0 };
+    pub fn init() Self {
+        return .{ .mapping = .{}, .data = .{}, .bits_per_entry = 0 };
     }
 
     pub fn getBlockIndex(self: *Self, rx: u32, ry: u32, rz: u32) BlockIndex {
@@ -1463,7 +1450,7 @@ pub const ChunkSection = struct {
         long.* = (long.* & ~mask) | shifted_id;
     }
 
-    pub fn setBlock(self: *Self, rx: u32, ry: u32, rz: u32, id: BLOCK_ID_INT) !void {
+    pub fn setBlock(self: *Self, cm: *ChunkMap, rx: u32, ry: u32, rz: u32, id: BLOCK_ID_INT) !void {
         if (self.hasMapping(id) or self.palatte_t == .direct) { //No need to update just set relevent data
         } else {
             const max_mapping = std.math.pow(BLOCK_ID_INT, 2, self.bits_per_entry);
@@ -1476,8 +1463,8 @@ pub const ChunkSection = struct {
                 };
 
                 const new_bpl = @divTrunc(64, new_bpe);
-                var new_data = std.ArrayList(u64).init(self.data.allocator);
-                try new_data.resize(@divTrunc(BLOCKS_PER_SECTION, new_bpl) + 1);
+                var new_data = std.ArrayList(u64){};
+                try new_data.resize(cm.alloc, @divTrunc(BLOCKS_PER_SECTION, new_bpl) + 1);
                 @memset(new_data.items, 0);
                 //std.mem.set(u64, new_data.items, 0);
 
@@ -1499,11 +1486,11 @@ pub const ChunkSection = struct {
                     }
                 }
 
-                self.data.deinit();
+                self.data.deinit(cm.alloc);
                 self.data = new_data;
                 self.bits_per_entry = @as(u8, @intCast(new_bpe));
             }
-            try self.mapping.append(id);
+            try self.mapping.append(cm.alloc, id);
         }
         self.setData(rx, ry, rz, id);
     }
@@ -1519,9 +1506,9 @@ pub const ChunkSection = struct {
         };
     }
 
-    pub fn deinit(self: *Self) void {
-        self.mapping.deinit();
-        self.data.deinit();
+    pub fn deinit(self: *Self, alloc: std.mem.Allocator) void {
+        self.mapping.deinit(alloc);
+        self.data.deinit(alloc);
     }
 };
 
@@ -1564,14 +1551,14 @@ pub const TagRegistry = struct {
         values: []const []const u8,
     };
 
-    strings: std.ArrayList(std.ArrayList(u8)),
+    strings: *StringStorage,
 
     tags: std.StringHashMap(std.StringHashMap(std.ArrayList(u32))),
     alloc: std.mem.Allocator,
 
-    pub fn init(alloc: std.mem.Allocator) Self {
+    pub fn init(alloc: std.mem.Allocator, str_store: *StringStorage) Self {
         return Self{
-            .strings = std.ArrayList(std.ArrayList(u8)).init(alloc),
+            .strings = str_store,
             .tags = std.StringHashMap(std.StringHashMap(std.ArrayList(u32))).init(alloc),
             .alloc = alloc,
         };
@@ -1645,26 +1632,20 @@ pub const TagRegistry = struct {
     }
 
     pub fn addTag(self: *Self, tag_ident: []const u8, tag_name: []const u8, id_list: []const u32) !void {
-        const r = try self.tags.getOrPut(tag_ident);
+        std.debug.print("{s}, {s}\n", .{ tag_ident, tag_name });
+        const r = try self.tags.getOrPut(try self.strings.store(tag_ident));
         if (!r.found_existing) {
             r.value_ptr.* = std.StringHashMap(std.ArrayList(u32)).init(self.alloc);
-            try self.strings.append(std.ArrayList(u8).init(self.alloc));
-            try self.strings.items[self.strings.items.len - 1].appendSlice(tag_ident);
-            r.key_ptr.* = self.strings.items[self.strings.items.len - 1].items;
         }
 
-        const r2 = try r.value_ptr.getOrPut(tag_name);
+        const r2 = try r.value_ptr.getOrPut(try self.strings.store(tag_name));
         if (!r2.found_existing) {
-            r2.value_ptr.* = std.ArrayList(u32).init(self.alloc);
-
-            try self.strings.append(std.ArrayList(u8).init(self.alloc));
-            try self.strings.items[self.strings.items.len - 1].appendSlice(tag_name);
-            r2.key_ptr.* = self.strings.items[self.strings.items.len - 1].items;
+            r2.value_ptr.* = std.ArrayList(u32){};
         } else {
             unreachable;
         }
 
-        try r2.value_ptr.appendSlice(id_list);
+        try r2.value_ptr.appendSlice(self.alloc, id_list);
     }
 
     pub fn hasTag(self: *const Self, block_id: usize, tag_type: []const u8, tag: []const u8) bool {
@@ -1709,16 +1690,11 @@ pub const TagRegistry = struct {
         while (it.next()) |kv| {
             var tit = kv.value_ptr.iterator();
             while (tit.next()) |kv2| {
-                kv2.value_ptr.deinit();
+                kv2.value_ptr.deinit(self.alloc);
             }
             kv.value_ptr.deinit();
         }
         self.tags.deinit();
-
-        for (self.strings.items) |*str| {
-            str.deinit();
-        }
-        self.strings.deinit();
     }
 };
 

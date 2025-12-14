@@ -27,7 +27,7 @@ const Lua = graph.Lua;
 const parseSwitch = @import("parseSwitch.zig").parseSwitch;
 const drawThread = @import("draw.zig").drawThread;
 
-pub const std_options = .{
+pub const std_options: std.Options = .{
     .log_level = .debug,
     .logFn = myLogFn,
 };
@@ -58,7 +58,7 @@ pub fn myLogFn(
     // Print the message to stderr, silently ignoring any errors
     std.debug.lockStdErr();
     defer std.debug.unlockStdErr();
-    const stderr = std.io.getStdErr().writer();
+    const stderr = std.fs.File.stderr().deprecatedWriter();
     nosuspend stderr.print(prefix ++ format ++ "\n", args) catch return;
 }
 
@@ -68,9 +68,10 @@ pub const PacketParse = struct {
     data_len: ?u32 = null,
     len_len: ?u32 = null,
     num_read: u32 = 0,
+    alloc: std.mem.Allocator,
 
     pub fn reset(self: *@This()) !void {
-        try self.buf.resize(0);
+        try self.buf.resize(self.alloc, 0);
         self.state = .len;
         self.data_len = null;
         self.len_len = null;
@@ -105,7 +106,7 @@ pub const LuaApi = struct {
     const sToE = std.meta.stringToEnum;
     const log = std.log.scoped(.lua);
     const Self = @This();
-    const ActionListT = std.ArrayList(astar.AStarContext.PlayerActionItem);
+    const ActionListT = std.array_list.Managed(astar.AStarContext.PlayerActionItem);
     const PlayerActionItem = astar.AStarContext.PlayerActionItem;
     thread_data: *bot.BotScriptThreadData,
     vm: *Lua,
@@ -121,15 +122,15 @@ pub const LuaApi = struct {
 
     pub fn registerAllStruct(self: *Lua, comptime api_struct: type) void {
         const info = @typeInfo(api_struct);
-        inline for (info.Struct.decls) |decl| {
+        inline for (info.@"struct".decls) |decl| {
             const t = @TypeOf(@field(api_struct, decl.name));
             const tinfo = @typeInfo(t);
             const lua_name = decl.name;
             switch (tinfo) {
-                .Fn => self.reg(lua_name, @field(api_struct, decl.name)),
+                .@"fn" => self.reg(lua_name, @field(api_struct, decl.name)),
                 //else => |crass| @compileError("Cannot export to lua: " ++ @tagName(crass)),
                 //@typeName(@TypeOf(@field(api_struct, decl.name)))),
-                .Pointer => |p| {
+                .pointer => |p| {
                     _ = p;
                     //if (p.size == .Slice and p.child == u8) {
                     //    self.setGlobal(lua_name, @field(api_struct, decl.name));
@@ -142,8 +143,8 @@ pub const LuaApi = struct {
 
     fn stripErrorUnion(comptime T: type) type {
         const info = @typeInfo(T);
-        if (info != .ErrorUnion) @compileError("stripErrorUnion expects an error union!");
-        return info.ErrorUnion.payload;
+        if (info != .error_union) @compileError("stripErrorUnion expects an error union!");
+        return info.error_union.payload;
     }
 
     fn errc(to_check: anytype) ?stripErrorUnion(@TypeOf(to_check)) {
@@ -405,7 +406,7 @@ pub const LuaApi = struct {
             defer _ = self.endHalt();
             self.bo.modify_mutex.lock();
             defer self.bo.modify_mutex.unlock();
-            var ar = std.ArrayList(u8).init(self.world.alloc);
+            var ar = std.array_list.Managed(u8).init(self.world.alloc);
             ar.appendSlice(p) catch unreachable;
             errc(actions.append(.{ .chat = .{ .str = ar, .is_command = true } })) orelse return 0;
 
@@ -425,7 +426,7 @@ pub const LuaApi = struct {
             defer _ = self.endHalt();
             self.bo.modify_mutex.lock();
             defer self.bo.modify_mutex.unlock();
-            var ar = std.ArrayList(u8).init(self.world.alloc);
+            var ar = std.array_list.Managed(u8).init(self.world.alloc);
             ar.appendSlice(p) catch unreachable;
             errc(actions.append(.{ .chat = .{ .str = ar, .is_command = false } })) orelse return 0;
 
@@ -643,13 +644,13 @@ pub const LuaApi = struct {
                 while (remaining > max_time_ms) : (remaining -= max_time_ms) {
                     _ = self.beginHalt();
                     defer _ = self.endHalt();
-                    std.time.sleep(max_time_ms * std.time.ns_per_ms);
+                    std.Thread.sleep(max_time_ms * std.time.ns_per_ms);
                 }
             }
             const stime = n_ms % max_time_ms;
             _ = self.beginHalt();
             defer _ = self.endHalt();
-            std.time.sleep(stime);
+            std.Thread.sleep(stime);
             return 0;
         }
 
@@ -715,7 +716,7 @@ pub const LuaApi = struct {
             Lua.c.lua_settop(L, 1);
             const head_block = self.vm.getArg(L, V3i, 1);
 
-            var list = std.ArrayList(V3i).init(self.vm.fba.allocator());
+            var list = std.array_list.Managed(V3i).init(self.vm.fba.allocator());
             for (0..9) |y| {
                 for (0..9) |x| {
                     const fx: i32 = @intCast(x);
@@ -761,7 +762,7 @@ pub const LuaApi = struct {
             const pos = self.bo.getPos();
             defer self.bo.modify_mutex.unlock();
 
-            var list = std.ArrayList(i32).init(self.vm.fba.allocator());
+            var list = std.array_list.Managed(i32).init(self.vm.fba.allocator());
 
             self.world.entities_mutex.lock();
             defer self.world.entities_mutex.unlock();
@@ -790,7 +791,7 @@ pub const LuaApi = struct {
             const pos = self.bo.getPos();
             defer self.bo.modify_mutex.unlock();
 
-            var list = std.ArrayList(V3i).init(self.vm.fba.allocator());
+            var list = std.array_list.Managed(V3i).init(self.vm.fba.allocator());
 
             self.world.entities_mutex.lock();
             defer self.world.entities_mutex.unlock();
@@ -849,7 +850,7 @@ pub const LuaApi = struct {
             _ = face;
             const actions = self.beginHalt();
             defer _ = self.endHalt();
-            if (self.bo.inventory.findItem(self.world.reg, item_name)) |found| {
+            if (self.bo.inventory.findItem(&self.world.reg, item_name)) |found| {
                 errc(actions.append(.{ .place_block = .{ .pos = bpos } })) orelse return 0;
                 errc(actions.append(.{ .hold_item = .{ .slot_index = @as(u16, @intCast(found.index)) } })) orelse return 0;
             } else {
@@ -1377,6 +1378,7 @@ pub fn luaBotScript(bo: *Bot, alloc: std.mem.Allocator, world: *McWorld, filenam
 
 pub fn updateLoop(exit_mutex: *std.Thread.Mutex, bo: *Bot, arena_alloc: std.mem.Allocator, world: *McWorld) !void {
     const log = std.log.scoped(.update);
+    var write_buf: [4096]u8 = undefined;
     var skip_ticks: i32 = 0;
     const dt: f64 = 1.0 / 20.0;
     while (true) {
@@ -1393,7 +1395,12 @@ pub fn updateLoop(exit_mutex: *std.Thread.Mutex, bo: *Bot, arena_alloc: std.mem.
         bo.modify_mutex.lock();
         bo.update(dt, 1);
         bo.modify_mutex.unlock();
-        var bp = mc.PacketCtx{ .packet = try mc.Packet.init(arena_alloc, bo.compression_threshold), .server = (std.net.Stream{ .handle = bo.fd }).writer(), .mutex = &bo.fd_mutex };
+        var serv_writer = (std.net.Stream{ .handle = bo.fd }).writer(&write_buf);
+        var bp = mc.PacketCtx{
+            .packet = try mc.Packet.init(arena_alloc, bo.compression_threshold),
+            .server = &serv_writer.interface,
+            .mutex = &bo.fd_mutex,
+        };
         { // bot Mutex held within this block
             bo.modify_mutex.lock();
             defer bo.modify_mutex.unlock();
@@ -1423,7 +1430,7 @@ pub fn updateLoop(exit_mutex: *std.Thread.Mutex, bo: *Bot, arena_alloc: std.mem.
                             const pw = mc.lookAtBlock(bpos, V3f.new(0, 0, 0), 0);
                             while (true) {
                                 const move_vec = th_d.move_state.update(adt) catch |err| {
-                                    log.err("move_state.update failed, canceling move {!}", .{err});
+                                    log.err("move_state.update failed, canceling move {t}", .{err});
                                     try th_d.clearActions();
                                     th_d.setError(.{ .code = "invalidMove", .msg = "Error occured during move_state.update" });
                                     return;
@@ -1605,7 +1612,7 @@ pub fn updateLoop(exit_mutex: *std.Thread.Mutex, bo: *Bot, arena_alloc: std.mem.
                                     th_d.timer = null;
                                     th_d.nextAction(0, bpos);
                                 }
-                                if (bo.inventory.findToolForMaterial(world.reg, block.material)) |match| {
+                                if (bo.inventory.findToolForMaterial(&world.reg, block.material)) |match| {
                                     const hardness = block.hardness.?;
                                     const btime = Reg.calculateBreakTime(match.mul, hardness, .{
                                         .haste_level = bo.getEffect(.Haste),
@@ -1703,7 +1710,7 @@ pub fn updateLoop(exit_mutex: *std.Thread.Mutex, bo: *Bot, arena_alloc: std.mem.
         if (tick_took > dtns) {
             log.warn("tick took {d:.2} ms", .{tick_took * std.time.ms_per_s / std.time.ns_per_s});
         } else {
-            std.time.sleep(dtns - tick_took);
+            std.Thread.sleep(dtns - tick_took);
         }
         //std.time.sleep(@as(u64, @intFromFloat(std.time.ns_per_s * dt)));
     }
@@ -1766,7 +1773,6 @@ pub fn main() !void {
     defer _ = gpa.detectLeaks();
     errdefer _ = gpa.detectLeaks();
     const alloc = gpa.allocator();
-    const cwd = std.fs.cwd();
     var arg_it = try std.process.argsWithAllocator(alloc);
     defer arg_it.deinit();
 
@@ -1783,10 +1789,10 @@ pub fn main() !void {
     if (args.doc != null) {
         const info = @typeInfo(LuaApi.Api);
         //const seperator = "";
-        inline for (info.Struct.decls) |d| {
+        inline for (info.@"struct".decls) |d| {
             const fi = @field(LuaApi.Api, d.name);
             switch (@typeInfo(@TypeOf(fi))) {
-                .Struct => {
+                .@"struct" => {
                     if (@TypeOf(fi) == LuaApi.Doc) {
                         const dd = @field(LuaApi.Api, d.name);
                         std.debug.print("{s}:\n", .{d.name});
@@ -1811,10 +1817,6 @@ pub fn main() !void {
     var arena_allocs = std.heap.ArenaAllocator.init(alloc);
     defer arena_allocs.deinit();
 
-    var dr = try Reg.DataReg.init(alloc, Proto.minecraftVersion);
-    defer dr.deinit();
-    try dr.addUserItemCategories(cwd, "item_sort.json");
-
     var config_vm = Lua.init();
     config_vm.loadAndRunFile("bot_config.lua");
     const bot_names = config_vm.getGlobal(config_vm.state, "bots", []struct {
@@ -1829,16 +1831,17 @@ pub fn main() !void {
     const epoll_fd = try std.posix.epoll_create1(0);
     defer std.posix.close(epoll_fd);
 
-    var world = McWorld.init(alloc, &dr);
+    var world = try McWorld.init(alloc);
     defer world.deinit();
 
     var event_structs: [config.MAX_BOTS]std.os.linux.epoll_event = undefined;
-    var stdin_event: std.os.linux.epoll_event = .{ .events = std.os.linux.EPOLL.IN, .data = .{ .fd = std.io.getStdIn().handle } };
-    try std.posix.epoll_ctl(epoll_fd, std.os.linux.EPOLL.CTL_ADD, std.io.getStdIn().handle, &stdin_event);
+    const stdin_fd = std.fs.File.stdin().handle;
+    var stdin_event: std.os.linux.epoll_event = .{ .events = std.os.linux.EPOLL.IN, .data = .{ .fd = stdin_fd } };
+    try std.posix.epoll_ctl(epoll_fd, std.os.linux.EPOLL.CTL_ADD, stdin_fd, &stdin_event);
 
     var bot_fd: i32 = 0;
     for (bot_names, 0..) |bn, i| {
-        const mb = try botJoin(alloc, bn.name, bn.script_name, ip, port, dr.version_id, &world);
+        const mb = try botJoin(alloc, bn.name, bn.script_name, ip, port, world.reg.version_id, world);
         event_structs[i] = .{ .events = std.os.linux.EPOLL.IN, .data = .{ .fd = mb.fd } };
         try std.posix.epoll_ctl(epoll_fd, std.os.linux.EPOLL.CTL_ADD, mb.fd, &event_structs[i]);
         try world.addBot(mb, @intCast(i));
@@ -1850,11 +1853,11 @@ pub fn main() !void {
     var events: [256]std.os.linux.epoll_event = undefined;
 
     var run = true;
-    var tb = PacketParse{ .buf = std.ArrayList(u8).init(alloc) };
-    defer tb.buf.deinit();
+    var tb = PacketParse{ .buf = .{}, .alloc = alloc };
+    defer tb.buf.deinit(alloc);
 
     if (args.draw != null) {
-        const draw_thread = try std.Thread.spawn(.{}, drawThread, .{ alloc, &world });
+        const draw_thread = try std.Thread.spawn(.{}, drawThread, .{ alloc, world });
         draw_thread.detach();
     }
 
@@ -1887,7 +1890,7 @@ pub fn main() !void {
                                 bt.handle = try std.Thread.spawn(.{}, luaBotScript, .{
                                     &bt.bot,
                                     alloc,
-                                    &world,
+                                    world,
                                     sn,
                                 });
                             }
@@ -1904,7 +1907,7 @@ pub fn main() !void {
         }
         const e_count = std.posix.epoll_wait(epoll_fd, &events, 10);
         for (events[0..e_count]) |eve| {
-            if (eve.data.fd == std.io.getStdIn().handle) {
+            if (eve.data.fd == stdin_fd) {
                 var msg: [256]u8 = undefined;
                 const n = try std.posix.read(eve.data.fd, &msg);
                 if (n == 0) { //Prevent integer overflow if user sends eof
@@ -1912,7 +1915,7 @@ pub fn main() !void {
                     continue;
                 }
 
-                var itt = std.mem.tokenize(u8, msg[0 .. n - 1], " ");
+                var itt = std.mem.tokenizeScalar(u8, msg[0 .. n - 1], ' ');
                 const key = itt.next() orelse continue;
                 if (std.meta.stringToEnum(ConsoleCommands, key)) |k| {
                     switch (k) {
@@ -1931,7 +1934,7 @@ pub fn main() !void {
                             var empty_slot = false;
                             for (world.bot_threads, 0..) |b, i| {
                                 if (b == null) {
-                                    const mb = try botJoin(alloc, bname, script_name, ip, port, dr.version_id, &world);
+                                    const mb = try botJoin(alloc, bname, script_name, ip, port, world.reg.version_id, world);
                                     event_structs[i] = .{ .events = std.os.linux.EPOLL.IN, .data = .{ .fd = mb.fd } };
                                     try std.posix.epoll_ctl(epoll_fd, std.os.linux.EPOLL.CTL_ADD, mb.fd, &event_structs[i]);
                                     try world.addBot(mb, @intCast(i));
@@ -1977,7 +1980,7 @@ pub fn main() !void {
                             }
                         },
                         .draw => {
-                            const draw_thread = try std.Thread.spawn(.{}, drawThread, .{ alloc, &world });
+                            const draw_thread = try std.Thread.spawn(.{}, drawThread, .{ alloc, world });
                             draw_thread.detach();
                         },
                         .query => { //query the tag table, "query ?namespace ?tag"
@@ -2012,7 +2015,7 @@ pub fn main() !void {
                 } else {
                     std.debug.print("Unknown command: \"{s}\"\n", .{key});
                     std.debug.print("Possible commands: \n", .{});
-                    inline for (@typeInfo(ConsoleCommands).Enum.fields) |f| {
+                    inline for (@typeInfo(ConsoleCommands).@"enum".fields) |f| {
                         std.debug.print("\t{s}\n", .{f.name});
                     }
                 }
@@ -2038,8 +2041,8 @@ pub fn main() !void {
                         pbuf[ppos] = buf[0];
                         ppos += 1;
                         if (buf[0] & 0x80 == 0) {
-                            var fbs = std.io.FixedBufferStream([]u8){ .buffer = pbuf[0..ppos], .pos = 0 };
-                            pp.data_len = @as(u32, @intCast(mc.readVarInt(fbs.reader())));
+                            var reader: std.Io.Reader = .fixed(pbuf[0..ppos]);
+                            pp.data_len = @as(u32, @intCast(mc.readVarInt(&reader)));
                             pp.len_len = @as(u32, @intCast(ppos));
 
                             if (pp.data_len.? == 0)
@@ -2047,7 +2050,7 @@ pub fn main() !void {
 
                             pp.state = .data;
                             if (pp.data_len.? > pbuf.len - pp.len_len.?) {
-                                try pp.buf.resize(pp.data_len.? + pp.len_len.?);
+                                try pp.buf.resize(alloc, pp.data_len.? + pp.len_len.?);
 
                                 @memcpy(pp.buf.items[0..ppos], pbuf[0..ppos]);
                                 bytes_read += pp.data_len.?;
@@ -2070,8 +2073,8 @@ pub fn main() !void {
                             }
 
                             if (nr == num_left_to_read) {
-                                try parseSwitch(alloc, world.getBotFromFd(eve.data.fd), pp.buf.items, &world);
-                                try pp.buf.resize(0);
+                                try parseSwitch(alloc, world.getBotFromFd(eve.data.fd), pp.buf.items, world);
+                                try pp.buf.resize(alloc, 0);
                                 try pp.reset();
                                 break :local;
                             }
@@ -2086,7 +2089,7 @@ pub fn main() !void {
                             } //TODO properly support partial reads
 
                             if (nr == num_left_to_read) {
-                                try parseSwitch(alloc, world.getBotFromFd(eve.data.fd), pbuf[0 .. pp.data_len.? + pp.len_len.?], &world);
+                                try parseSwitch(alloc, world.getBotFromFd(eve.data.fd), pbuf[0 .. pp.data_len.? + pp.len_len.?], world);
                                 bytes_read += pp.data_len.?;
                                 try pp.reset();
 

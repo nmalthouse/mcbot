@@ -4,7 +4,7 @@ Linux only because epoll() is used.
 [Lua API documentation](lua_doc.md)
 
 ## Running:
-        # Install zig version 0.13.0
+        # Install zig version 0.15.2
         # make sure you have the following libraries installed system-wide:
         # libepoxy
         # sdl2

@@ -125,7 +125,7 @@ pub const AStarContext = struct {
             match: Match,
             count: u8 = 1,
         };
-        chat: struct { str: std.ArrayList(u8), is_command: bool },
+        chat: struct { str: std.array_list.Managed(u8), is_command: bool },
 
         eat: void,
         movement: MoveItem,
@@ -155,7 +155,7 @@ pub const AStarContext = struct {
             }
         }
     };
-    pub const ActionListT = std.ArrayList(PlayerActionItem);
+    pub const ActionListT = std.array_list.Managed(PlayerActionItem);
 
     pub const BreakBlock = struct {
         pos: V3i,
@@ -261,7 +261,7 @@ pub const AStarContext = struct {
     //Write a new flood fill with better predicat system
     //A want to do a walkable flood fill for any1`
 
-    pub fn floodfillCommonBlock(self: *Self, start: V3f, blockid: Reg.BlockId, max_dist: f32, dim_id: i32) !?std.ArrayList(V3i) {
+    pub fn floodfillCommonBlock(self: *Self, start: V3f, blockid: Reg.BlockId, max_dist: f32, dim_id: i32) !?std.array_list.Managed(V3i) {
         var last_matching_pos = start;
         try self.reset(dim_id);
         try self.addOpen(.{ .x = @as(i32, @intFromFloat(start.x)), .y = @as(i32, @intFromFloat(start.y)), .z = @as(i32, @intFromFloat(start.z)) });
@@ -301,7 +301,7 @@ pub const AStarContext = struct {
                 }
             }
             if (self.openq.items.len == 0) {
-                var tiles = std.ArrayList(V3i).init(self.alloc);
+                var tiles = std.array_list.Managed(V3i).init(self.alloc);
                 var cit = self.closed.valueIterator();
                 while (cit.next()) |p| {
                     if (self.world.reg.getBlockIdFromState(p.*.block_id) == blockid)
@@ -405,7 +405,7 @@ pub const AStarContext = struct {
         dimension_id: i32,
         start: V3f,
         goal: V3f,
-        actions: *std.ArrayList(PlayerActionItem),
+        actions: *std.array_list.Managed(PlayerActionItem),
         params: struct {
             max_iterations: usize = ITERATION_LIMIT,
             min_distance: ?f32 = null, //if set, a node within this distance from goal is a match
@@ -537,7 +537,7 @@ pub const AStarContext = struct {
         const block_above = self.world.chunkdata(self.dim_id).getBlock(V3i.new(node.x, node.y + 2, node.z)) orelse 0;
         const direct_adj = [_]u32{ 1, 3, 5, 7 };
         const diag_adj = [_]u32{ 0, 2, 4, 6 };
-        var acat: [8]ColumnHelper.Category = .{.{ .cat = .blocked }} ** 8;
+        var acat: [8]ColumnHelper.Category = .{ColumnHelper.Category{ .cat = .blocked }} ** 8;
         for (direct_adj) |di| {
             const avec = ADJ[di];
             acat[di] = self.catagorizeAdjColumn(node.x + avec.x, node.y - 1, node.z + avec.y, false, 2, di);

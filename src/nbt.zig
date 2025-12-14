@@ -27,37 +27,6 @@
 
 const std = @import("std");
 
-pub fn TrackingReader(comptime readerT: type) type {
-    return struct {
-        const Self = @This();
-        pub const Reader = std.io.Reader(*Self, readerT.Error, read);
-
-        buffer: std.ArrayList(u8),
-        child_reader: readerT,
-
-        pub fn init(alloc: std.mem.Allocator, child_reader: readerT) Self {
-            return Self{ .buffer = std.ArrayList(u8).init(alloc), .child_reader = child_reader };
-        }
-
-        pub fn deinit(self: *Self) void {
-            self.buffer.deinit();
-        }
-
-        pub fn read(self: *Self, buffer: []u8) readerT.Error!usize {
-            const num_read = try self.child_reader.read(buffer);
-            self.buffer.appendSlice(buffer[0..num_read]) catch unreachable;
-            return num_read;
-        }
-
-        pub fn reader(self: *Self) Reader {
-            return .{ .context = self };
-        }
-    };
-}
-//fn(*nbt.TrackingReader(io.reader.Reader(*io.fixed_buffer_stream.FixedBufferStream([]const u8),error{},(function 'read'))), []u8) error{}!usize'
-
-//fn(nbt.TrackingReader(io.reader.Reader(*io.fixed_buffer_stream.FixedBufferStream([]const u8),error{},(function 'read'))), []u8) error{}!usize'
-
 pub const Tag = enum(u8) {
     end,
     byte,
@@ -230,10 +199,7 @@ pub const Entry = union(Tag) {
     }
 };
 
-// TODO: Handle readers without Error decls
-pub fn ParseError(comptime ReaderType: type) type {
-    return std.mem.Allocator.Error || ReaderType.Error || error{ InvalidNbt, EndOfStream };
-}
+pub const ParseError = std.mem.Allocator.Error || std.Io.Reader.Error || error{ InvalidNbt, EndOfStream };
 
 pub const EntryWithName = struct { name: ?[]const u8, entry: Entry };
 
@@ -242,13 +208,13 @@ pub const EntryWithName = struct { name: ?[]const u8, entry: Entry };
 //    return (try parseWithOptions(allocator, reader, true, null));
 //}
 
-pub fn parseAnonCompound(alloc: std.mem.Allocator, reader: anytype, is_network: bool) ParseError(@TypeOf(reader))!Entry {
+pub fn parseAnonCompound(alloc: std.mem.Allocator, reader: *std.Io.Reader, is_network: bool) ParseError!Entry {
     const res = try parse(alloc, reader, .{ .in_compound = true, .tag_type = null, .is_networked_root = is_network });
     //if (res.entry != .compound) return error.InvalidNbt;
     return res.entry;
 }
 
-pub fn parseAsCompoundEntry(allocator: std.mem.Allocator, reader: anytype, is_network: bool) ParseError(@TypeOf(reader))!Entry {
+pub fn parseAsCompoundEntry(allocator: std.mem.Allocator, reader: *std.Io.Reader, is_network: bool) ParseError!Entry {
     const result = try parse(allocator, reader, .{
         .in_compound = true,
         .tag_type = null,
@@ -262,47 +228,47 @@ pub fn parseAsCompoundEntry(allocator: std.mem.Allocator, reader: anytype, is_ne
 /// Caller owns returned memory. Using an Arena is recommended.
 pub fn parse(
     allocator: std.mem.Allocator,
-    reader: anytype,
+    reader: *std.Io.Reader,
     options: struct {
         in_compound: bool = true,
         tag_type: ?Tag = null,
         is_networked_root: bool = false,
     },
-) ParseError(@TypeOf(reader))!EntryWithName {
-    const tag = options.tag_type orelse (std.meta.intToEnum(Tag, try reader.readByte()) catch return error.InvalidNbt);
+) ParseError!EntryWithName {
+    const tag = options.tag_type orelse (std.meta.intToEnum(Tag, try reader.takeByte()) catch return error.InvalidNbt);
 
     const name = if (!options.is_networked_root and options.in_compound and tag != .end) n: {
-        const nn = try allocator.alloc(u8, try reader.readInt(u16, .big));
-        _ = try reader.readAll(nn);
+        const nn = try allocator.alloc(u8, try reader.takeInt(u16, .big));
+        _ = try reader.readSliceAll(nn);
         break :n nn;
     } else null;
 
     const entry: Entry = switch (tag) {
         .end => .end,
-        .byte => .{ .byte = try reader.readInt(i8, .big) },
-        .short => .{ .short = try reader.readInt(i16, .big) },
-        .int => .{ .int = try reader.readInt(i32, .big) },
-        .long => .{ .long = try reader.readInt(i64, .big) },
-        .float => .{ .float = @as(f32, @bitCast(try reader.readInt(u32, .big))) },
-        .double => .{ .double = @as(f64, @bitCast(try reader.readInt(u64, .big))) },
+        .byte => .{ .byte = try reader.takeInt(i8, .big) },
+        .short => .{ .short = try reader.takeInt(i16, .big) },
+        .int => .{ .int = try reader.takeInt(i32, .big) },
+        .long => .{ .long = try reader.takeInt(i64, .big) },
+        .float => .{ .float = @as(f32, @bitCast(try reader.takeInt(u32, .big))) },
+        .double => .{ .double = @as(f64, @bitCast(try reader.takeInt(u64, .big))) },
         .byte_array => ba: {
-            const len = try reader.readInt(i32, .big);
+            const len = try reader.takeInt(i32, .big);
             std.debug.assert(len >= 0);
             const array = try allocator.alloc(i8, @as(usize, @intCast(len)));
-            _ = try reader.readAll(@as([]u8, @ptrCast(array)));
+            _ = try reader.readSliceAll(@as([]u8, @ptrCast(array)));
             break :ba .{ .byte_array = array };
         },
         .string => str: {
-            const string = try allocator.alloc(u8, try reader.readInt(u16, .big));
-            _ = try reader.readAll(string);
+            const string = try allocator.alloc(u8, try reader.takeInt(u16, .big));
+            _ = try reader.readSliceAll(string);
             break :str .{ .string = string };
         },
         .list => lis: {
             var entries = Entry.List.Entries{};
-            const @"type" = std.meta.intToEnum(Tag, try reader.readByte()) catch return error.InvalidNbt;
+            const @"type" = std.meta.intToEnum(Tag, try reader.takeByte()) catch return error.InvalidNbt;
 
             // TODO: Handle negatives, ends
-            const len = try reader.readInt(i32, .big);
+            const len = try reader.takeInt(i32, .big);
             std.debug.assert(len >= 0);
             try entries.ensureTotalCapacity(allocator, @as(usize, @intCast(len)));
             entries.items.len = @as(usize, @intCast(len));
@@ -322,17 +288,17 @@ pub fn parse(
             break :com .{ .compound = hashmap };
         },
         .int_array => ia: {
-            const len = try reader.readInt(i32, .big);
+            const len = try reader.takeInt(i32, .big);
             std.debug.assert(len >= 0);
             const array = try allocator.alloc(i32, @as(usize, @intCast(len)));
-            for (array) |*i| i.* = try reader.readInt(i32, .big);
+            for (array) |*i| i.* = try reader.takeInt(i32, .big);
             break :ia .{ .int_array = array };
         },
         .long_array => la: {
-            const len = try reader.readInt(i32, .big);
+            const len = try reader.takeInt(i32, .big);
             std.debug.assert(len >= 0);
             const array = try allocator.alloc(i64, @as(usize, @intCast(len)));
-            for (array) |*i| i.* = try reader.readInt(i64, .big);
+            for (array) |*i| i.* = try reader.takeInt(i64, .big);
             break :la .{ .long_array = array };
         },
     };

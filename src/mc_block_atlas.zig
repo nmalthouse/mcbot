@@ -49,12 +49,12 @@ pub fn buildAtlasGeneric(
     var itdir = try pack_dir.openDir(res_path, .{ .iterate = true });
     defer itdir.close();
 
-    var pngs = std.ArrayList([]const u8).init(alloc);
+    var pngs = std.ArrayList([]const u8){};
     defer {
         for (pngs.items) |png| {
             alloc.free(png);
         }
-        pngs.deinit();
+        pngs.deinit(alloc);
     }
 
     var it = itdir.iterate();
@@ -62,7 +62,7 @@ pub fn buildAtlasGeneric(
     while (item != null) : (item = try it.next()) {
         if (item.?.kind == .file) {
             const slice = try alloc.dupe(u8, item.?.name);
-            try pngs.append(slice);
+            try pngs.append(alloc, slice);
         }
     }
 
@@ -71,8 +71,8 @@ pub fn buildAtlasGeneric(
     var atlas_bitmap = try graph.Bitmap.initBlank(alloc, width * entry_w, width * entry_w, .rgba_8);
     defer atlas_bitmap.data.deinit();
 
-    var proto_map = std.ArrayList(u16).init(alloc);
-    try proto_map.appendNTimes(McAtlas.left_out_sentinal, blocks.len);
+    var proto_map = std.ArrayList(u16){};
+    try proto_map.appendNTimes(alloc, McAtlas.left_out_sentinal, blocks.len);
 
     const Match = struct {
         pub fn ln(ctx: u8, a: @This(), b: @This()) bool {
@@ -82,37 +82,31 @@ pub fn buildAtlasGeneric(
         index: usize,
         len: usize,
     };
-    var matches = std.ArrayList(Match).init(alloc);
-    defer matches.deinit();
+    var matches = std.ArrayList(Match){};
+    defer matches.deinit(alloc);
 
     var left_out_count: usize = 0;
     var atlas_index: usize = 0;
     for (blocks) |block| {
-        try matches.resize(0);
+        try matches.resize(alloc, 0);
         for (pngs.items, 0..) |png_file, pi| {
             const idiff = std.mem.indexOfDiff(u8, png_file, block.name);
             if (idiff == block.name.len)
-                try matches.append(.{ .index = pi, .len = png_file.len });
+                try matches.append(alloc, .{ .index = pi, .len = png_file.len });
         }
 
         std.sort.insertion(Match, matches.items, @as(u8, 0), Match.ln);
         if (matches.items.len > 0) {
-            var strcat = std.ArrayList(u8).init(alloc);
-            defer strcat.deinit();
-            try strcat.appendSlice(res_path);
-            try strcat.append('/');
-            try strcat.appendSlice(pngs.items[matches.items[0].index]);
-
             var bmp = try graph.Bitmap.initFromPngFile(alloc, itdir, pngs.items[matches.items[0].index]);
             defer bmp.data.deinit();
-            bmp.copySub(
-                0,
-                0,
-                entry_w,
-                entry_w,
-                &atlas_bitmap,
+            try atlas_bitmap.copySubR(
                 @as(u32, @intCast((atlas_index % width) * entry_w)),
                 @as(u32, @intCast((atlas_index / width) * entry_w)),
+                &bmp,
+                0,
+                0,
+                entry_w,
+                entry_w,
             );
             proto_map.items[block.id] = @as(u16, @intCast(atlas_index));
 
@@ -124,7 +118,7 @@ pub fn buildAtlasGeneric(
     try atlas_bitmap.writeToPngFile(std.fs.cwd(), debug_img_path);
     return McAtlas{
         .texture = graph.Texture.initFromBitmap(atlas_bitmap, .{ .mag_filter = graph.c.GL_NEAREST }),
-        .protocol_id_to_atlas_map = try proto_map.toOwnedSlice(),
+        .protocol_id_to_atlas_map = try proto_map.toOwnedSlice(alloc),
         .entry_w = entry_w,
         .entry_span = width,
     };

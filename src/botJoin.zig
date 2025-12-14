@@ -14,7 +14,11 @@ pub fn botJoin(alloc: std.mem.Allocator, bot_name: []const u8, script_name: ?[]c
     errdefer bot1.deinit();
     const s = try std.net.tcpConnectToHost(alloc, ip, port);
     bot1.fd = s.handle;
-    var pctx = mc.PacketCtx{ .packet = try mc.Packet.init(alloc, -1), .server = s.writer(), .mutex = &bot1.fd_mutex };
+
+    var write_buf: [4096]u8 = undefined;
+    var writer = s.writer(&write_buf);
+
+    var pctx = mc.PacketCtx{ .packet = try mc.Packet.init(alloc, -1), .server = &writer.interface, .mutex = &bot1.fd_mutex };
     defer pctx.packet.deinit();
     try pctx.setProtocol(ip, port, version_id);
     try pctx.loginStart(bot1.name);
@@ -24,12 +28,13 @@ pub fn botJoin(alloc: std.mem.Allocator, bot_name: []const u8, script_name: ?[]c
     const arena_alloc = arena_allocs.allocator();
     var comp_thresh: i32 = -1;
 
+    var read_buf: [4096]u8 = undefined;
+    var reader = s.reader(&read_buf);
     while (bot1.connection_state == .login or bot1.connection_state == .config) {
-        const pd = try mc.recvPacket(alloc, s.reader(), comp_thresh);
+        const pd = try mc.recvPacket(alloc, reader.interface(), comp_thresh);
         defer alloc.free(pd);
-        var fbs_ = mc.fbsT{ .buffer = pd, .pos = 0 };
-        //const parseT = mc.packetParseCtx(fbsT.Reader);
-        var parse = mc.parseT.init(fbs_.reader(), arena_alloc);
+        var fixed_reader: std.Io.Reader = .fixed(pd);
+        var parse = mc.PacketParseCtx.init(&fixed_reader, arena_alloc);
         const pid = parse.varInt();
         switch (bot1.connection_state) {
             else => {},
@@ -70,7 +75,7 @@ pub fn botJoin(alloc: std.mem.Allocator, bot_name: []const u8, script_name: ?[]c
                                     const ident = try parse.string(null);
                                     const num_ids = parse.varInt();
 
-                                    var ids = std.ArrayList(u32).init(alloc);
+                                    var ids = std.array_list.Managed(u32).init(alloc);
                                     defer ids.deinit();
                                     try ids.resize(@as(usize, @intCast(num_ids)));
                                     var ni: u32 = 0;
@@ -119,7 +124,7 @@ pub fn botJoin(alloc: std.mem.Allocator, bot_name: []const u8, script_name: ?[]c
                 },
                 .disconnect => {
                     const d = try Proto.Config_Clientbound.packets.Type_packet_disconnect.parse(&parse);
-                    log.warn("Disconnected: {s}\n", .{d.reason});
+                    log.warn("Disconnected: {t}\n", .{d.reason});
                     return error.disconnectedDuringConfig;
                 },
                 else => {

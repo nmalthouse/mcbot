@@ -230,7 +230,7 @@ pub const Inventory = struct {
     alloc: std.mem.Allocator,
 
     pub fn setSize(self: *Self, size: u32) !void {
-        try self.slots.resize(size);
+        try self.slots.resize(self.alloc, size);
         for (self.slots.items) |*item| {
             item.count = 0; //Mark as empty slot
         }
@@ -304,11 +304,11 @@ pub const Inventory = struct {
     //pub fn findItemMatching(self: *Self)void{ }
 
     pub fn init(alloc: std.mem.Allocator) Inventory {
-        return .{ .slots = std.ArrayList(mc.Slot).init(alloc), .alloc = alloc };
+        return .{ .slots = .{}, .alloc = alloc };
     }
 
     pub fn deinit(self: *@This()) void {
-        self.slots.deinit();
+        self.slots.deinit(self.alloc);
     }
 };
 
@@ -331,7 +331,7 @@ pub const BotScriptThreadData = struct {
     status_mutex: std.Thread.Mutex,
 
     ///These actions are evaluated in reverse
-    actions: std.ArrayList(astar.AStarContext.PlayerActionItem),
+    actions: std.array_list.Managed(astar.AStarContext.PlayerActionItem),
     action_index: ?usize = null,
     move_state: MovementState = undefined,
     timer: ?f64 = null,
@@ -346,7 +346,7 @@ pub const BotScriptThreadData = struct {
             .exit_mutex = .{},
             .status_mutex = .{},
             .reload_mutex = .{},
-            .actions = std.ArrayList(astar.AStarContext.PlayerActionItem).init(alloc),
+            .actions = std.array_list.Managed(astar.AStarContext.PlayerActionItem).init(alloc),
         };
     }
 
@@ -410,7 +410,7 @@ pub const BotScriptThreadData = struct {
     }
 
     pub fn setActionSlice(self: *Self, alloc: std.mem.Allocator, new: []const astar.AStarContext.PlayerActionItem, pos: V3f) !void {
-        var new_s = std.ArrayList(astar.AStarContext.PlayerActionItem).init(alloc);
+        var new_s = std.array_list.Managed(astar.AStarContext.PlayerActionItem).init(alloc);
         try new_s.appendSlice(new);
         self.setActions(new_s, pos);
     }
@@ -457,7 +457,7 @@ pub const Bot = struct {
     modify_mutex: std.Thread.Mutex = .{},
     fd_mutex: std.Thread.Mutex = .{},
     //This is only used for draw thread
-    action_list: std.ArrayList(astar.AStarContext.PlayerActionItem),
+    action_list: std.array_list.Managed(astar.AStarContext.PlayerActionItem),
     action_index: ?usize = null,
 
     held_item: ?mc.Slot = null,
@@ -484,7 +484,7 @@ pub const Bot = struct {
             .name = try alloc.dupe(u8, name_),
             .e_id = 0,
             .th_d = BotScriptThreadData.init(alloc),
-            .action_list = std.ArrayList(astar.AStarContext.PlayerActionItem).init(alloc),
+            .action_list = std.array_list.Managed(astar.AStarContext.PlayerActionItem).init(alloc),
             .interacted_inventory = Inventory.init(alloc),
         };
     }

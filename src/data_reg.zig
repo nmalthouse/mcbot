@@ -1,6 +1,8 @@
 const std = @import("std");
 const ProtoGen = @import("protocol_gen.zig");
 const vector = @import("vector.zig");
+const graph = @import("graph");
+const StringStorage = graph.StringStorage;
 const com = @import("common.zig");
 const J = std.json;
 
@@ -291,8 +293,7 @@ pub const Block = struct {
     states: []usize, //Indices into reg,state_list
 
     //filterLight: u8, not relevent
-    fn compareStateIds(ctx: u8, key: Block, actual: Block) std.math.Order {
-        _ = ctx;
+    fn compareStateIds(key: Block, actual: Block) std.math.Order {
         if (key.minStateId >= actual.minStateId and key.minStateId <= actual.maxStateId) return .eq;
         if (key.minStateId > actual.maxStateId) return .gt;
         if (key.minStateId < actual.minStateId) return .lt;
@@ -342,7 +343,7 @@ pub const DataReg = struct {
                 .map = std.AutoHashMap(ItemId, u16).init(alloc),
                 .alloc = alloc,
                 .string_tracker = std.StringHashMap(usize).init(alloc),
-                .categories = std.ArrayList([]const u8).init(alloc),
+                .categories = .{},
             };
         }
 
@@ -352,12 +353,10 @@ pub const DataReg = struct {
             for (self.categories.items) |item| {
                 self.alloc.free(item);
             }
-            self.categories.deinit();
+            self.categories.deinit(self.alloc);
         }
     };
 
-    string_storage: std.StringHashMap(u32),
-    strings: std.ArrayList([]const u8),
     statelist: std.ArrayList(Block.State),
 
     alloc: std.mem.Allocator,
@@ -378,7 +377,7 @@ pub const DataReg = struct {
     ent_j: std.json.Parsed(EntitiesJson),
     rec_j: std.json.Parsed(RecipeJson),
 
-    pub fn init(alloc: std.mem.Allocator, comptime version: []const u8) !Self {
+    pub fn init(alloc: std.mem.Allocator, comptime version: []const u8, strings: *StringStorage) !Self {
         const data_paths = try com.readJson(std.fs.cwd(), "minecraft-data/data/dataPaths.json", alloc, struct {
             pc: std.json.ArrayHashMap(std.json.ArrayHashMap([]const u8)),
         });
@@ -387,8 +386,6 @@ pub const DataReg = struct {
 
         var version_info = try com.readJson(try ProtoGen.getDir(&version_map, "version"), "version.json", alloc, VersionJson);
         defer version_info.deinit();
-        var string_storage = std.StringHashMap(u32).init(alloc);
-        var strings = std.ArrayList([]const u8).init(alloc);
 
         const jitems = try com.readJson(try ProtoGen.getDir(&version_map, "items"), "items.json", alloc, ItemsJson);
         defer jitems.deinit();
@@ -396,7 +393,7 @@ pub const DataReg = struct {
         var items = try alloc.alloc(Item, jitems.value.len);
         for (jitems.value, 0..) |item, i| {
             items[i] = item;
-            items[i].name = try dupeString(alloc, &string_storage, &strings, item.name);
+            items[i].name = try strings.store(item.name);
         }
         std.sort.heap(Item, items, {}, Item.asc);
         for (items, 0..) |item, i| {
@@ -421,14 +418,14 @@ pub const DataReg = struct {
 
         const blocks = try alloc.alloc(Block, block.value.len);
 
-        var empty = std.ArrayList(BlockId).init(alloc);
+        var empty = std.ArrayList(BlockId){};
         const h = std.hash.Wyhash.hash;
         var statetable = std.HashMap(Block.State, usize, Block.State.Context, std.hash_map.default_max_load_percentage).init(alloc);
-        var statelist = std.ArrayList(Block.State).init(alloc);
+        var statelist = std.ArrayList(Block.State){};
         defer statetable.deinit();
         for (block.value, 0..) |b, i| {
             if (b.boundingBox == .empty)
-                try empty.append(b.id);
+                try empty.append(alloc, b.id);
 
             const state_list = try alloc.alloc(usize, b.states.len);
             for (b.states, 0..) |st, si| {
@@ -445,28 +442,28 @@ pub const DataReg = struct {
                     state_list[si] = ost;
                 } else {
                     const duped_state = Block.State{
-                        .name = try dupeString(alloc, &string_storage, &strings, trystate.name),
+                        .name = try strings.store(trystate.name),
                         .type = switch (trystate.type) {
                             .int => trystate.type,
                             .boolean => trystate.type,
                             .enum_ => |e| blk: {
                                 var list = try alloc.alloc([]const u8, e.len);
                                 for (e, 0..) |it, ssi|
-                                    list[ssi] = try dupeString(alloc, &string_storage, &strings, it);
+                                    list[ssi] = try strings.store(it);
                                 break :blk .{ .enum_ = list };
                             },
                         },
                     };
                     const index = statelist.items.len;
-                    try statelist.append(duped_state);
+                    try statelist.append(alloc, duped_state);
                     try statetable.put(duped_state, index);
                     state_list[si] = index;
                 }
             }
 
             blocks[i] = .{
-                .name = try dupeString(alloc, &string_storage, &strings, b.name),
-                .material = try dupeString(alloc, &string_storage, &strings, b.material),
+                .name = try strings.store(b.name),
+                .material = try strings.store(b.material),
                 .id = b.id,
                 .hardness = b.hardness,
                 .resistance = b.resistance,
@@ -510,26 +507,12 @@ pub const DataReg = struct {
             .blocks = blocks,
             .materials = try Materials.initFromJson(alloc, mat.value),
             .empty_block_ids = empty,
-            .string_storage = string_storage,
-            .strings = strings,
             .statelist = statelist,
 
             .ent_j = ent,
             .rec_j = rec,
         };
         return ret;
-    }
-
-    pub fn dupeString(alloc: std.mem.Allocator, map: *std.StringHashMap(u32), strings: *std.ArrayList([]const u8), string: []const u8) ![]const u8 {
-        if (map.getEntry(string)) |e| {
-            e.value_ptr.* += 1;
-            return e.key_ptr.*;
-        }
-
-        const str = try alloc.dupe(u8, string);
-        try strings.append(str);
-        try map.put(str, 0);
-        return str;
     }
 
     pub fn addUserItemCategories(self: *Self, dir: std.fs.Dir, path: []const u8) !void {
@@ -556,7 +539,7 @@ pub const DataReg = struct {
             var it = cat.string_tracker.iterator();
             while (it.next()) |n| {
                 n.value_ptr.* = cat.categories.items.len;
-                try cat.categories.append(try self.alloc.dupe(u8, n.key_ptr.*));
+                try cat.categories.append(cat.alloc, try self.alloc.dupe(u8, n.key_ptr.*));
                 n.key_ptr.* = cat.categories.items[n.value_ptr.*];
             }
         }
@@ -595,12 +578,7 @@ pub const DataReg = struct {
             if (state.type == .enum_)
                 self.alloc.free(state.type.enum_);
         }
-        self.statelist.deinit();
-        for (self.strings.items) |item| {
-            self.alloc.free(item);
-        }
-        self.string_storage.deinit();
-        self.strings.deinit();
+        self.statelist.deinit(self.alloc);
         self.rec_map.deinit();
         self.item_categories.deinit();
         for (self.blocks) |b| {
@@ -611,7 +589,7 @@ pub const DataReg = struct {
         self.item_name_map.deinit();
         self.block_name_map.deinit();
         self.materials.deinit();
-        self.empty_block_ids.deinit();
+        self.empty_block_ids.deinit(self.alloc);
         self.ent_j.deinit();
         self.alloc.free(self.foods);
         self.rec_j.deinit();
@@ -644,13 +622,12 @@ pub const DataReg = struct {
         return self.materials.map.get(material);
     }
 
-    fn blockIdOrder(ctx: void, lhs: BlockId, rhs: BlockId) std.math.Order {
-        _ = ctx;
-        return std.math.order(lhs, rhs);
+    fn blockIdOrder(ctx: BlockId, rhs: BlockId) std.math.Order {
+        return std.math.order(ctx, rhs);
     }
 
     pub fn isBlockCollidable(self: *const Self, bid: BlockId) bool {
-        return std.sort.binarySearch(BlockId, bid, self.empty_block_ids.items, {}, blockIdOrder) == null;
+        return std.sort.binarySearch(BlockId, self.empty_block_ids.items, bid, blockIdOrder) == null;
     }
 
     pub fn getBlockFromState(self: *const Self, state_id: StateId) Block {
@@ -658,7 +635,7 @@ pub const DataReg = struct {
         block.minStateId = state_id;
         block.maxStateId = 0;
 
-        const index = std.sort.binarySearch(Block, block, self.blocks, @as(u8, 0), Block.compareStateIds) orelse unreachable;
+        const index = std.sort.binarySearch(Block, self.blocks, block, Block.compareStateIds) orelse unreachable;
         return self.blocks[index];
     }
 

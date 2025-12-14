@@ -1,5 +1,6 @@
 .{
-    .name = "mcbot",
+    .fingerprint = 0x704dc10fd1e3207c,
+    .name = .mcbot,
     .version = "0.0.1",
     .dependencies = .{
         .ratgraph = .{

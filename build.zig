@@ -9,9 +9,11 @@ pub fn build(b: *std.Build) void {
 
     const proto_gen = b.addExecutable(.{
         .name = "proto_gen",
-        .root_source_file = b.path("src/protocol_gen.zig"),
-        .target = target,
-        .optimize = optimize,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/protocol_gen.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
     });
     const gen_step = b.addRunArtifact(proto_gen);
 
@@ -19,18 +21,22 @@ pub fn build(b: *std.Build) void {
     gen_step.addArg(MC_VERSION_STRING);
 
     const wf = b.addWriteFiles();
-    wf.addCopyFileToSource(gen_proto, "src/protocol.zig");
+    _ = wf.addCopyFile(gen_proto, "src/protocol.zig");
+    //wf.addCopyFileToSource(gen_proto, "src/protocol.zig");
 
     const update_protocol_step = b.step("update-protocol", "update src/protocol_gen.zig to latest");
     update_protocol_step.dependOn(&wf.step);
 
     const exe = b.addExecutable(.{
         .name = "mcbot",
-        .root_source_file = b.path("src/main.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
     });
+    exe.root_module.linkSystemLibrary("lua", .{ .preferred_link_mode = .static });
     b.installArtifact(exe);
     exe.step.dependOn(&wf.step);
 
