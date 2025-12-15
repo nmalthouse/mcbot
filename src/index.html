@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html>
+    <head>
+        <title>Mcbot</title>
+        <script>
+            // Create WebSocket connection.
+            const socket = new WebSocket("ws://localhost:8080/main");
+            
+            // Connection opened
+            socket.addEventListener("open", (event) => {
+              socket.send("Hello Server!");
+            });
+            
+            // Listen for messages
+            socket.addEventListener("message", (event) => {
+                const obj = JSON.parse(event.data);
+
+                if(obj.kind == "bot"){
+
+                    var table = document.getElementById("bottable");
+                    var id = obj.id + 1;
+
+                    if(table.rows.length <= id){
+                        var tr = table.insertRow(id);
+                        var cell1 = tr.insertCell(0);
+                        cell1.innerHtml = id;
+                        tr.insertCell(1);
+                    }
+
+                    var tr = table.rows[id];
+
+                    tr.cells[1].innerHTML = obj.data;
+                }
+
+
+            });
+        </script>
+    </head>
+    <body>
+        <p>hello world my frend</p>
+        <div id="chat">
+        </div>
+
+        <table id="bottable">
+            <tr>
+                <th>Bot id</th>
+                <th>msg</th>
+            </tr>
+        </table>
+
+    </body>
+</html>

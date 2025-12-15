@@ -8,6 +8,7 @@ const Reg = @import("data_reg.zig");
 const nbt_zig = @import("nbt.zig");
 const config = @import("config");
 const graph = @import("graph");
+const http = @import("http.zig");
 const StringStorage = graph.StringStorage;
 
 pub fn RingBuf(comptime n: usize, comptime T: type) type {
@@ -159,8 +160,6 @@ pub const McWorld = struct {
     str_store: StringStorage,
 
     ///All api calls to chunk_data are locked internally
-    //chunk_data: mc.ChunkMap, //TODO support dimensions
-
     dimension_map: std.StringHashMap(DimInfo),
     dimensions: std.AutoHashMap(i32, Dimension),
 
@@ -189,6 +188,8 @@ pub const McWorld = struct {
     has_tag_table: bool = false,
     tag_table: mc.TagRegistry,
 
+    webserv: http.Context,
+
     pub fn init(alloc: std.mem.Allocator) !*Self {
         const self = try alloc.create(@This());
         self.str_store = try .init(alloc);
@@ -202,6 +203,7 @@ pub const McWorld = struct {
             .entities = std.AutoHashMap(i32, Entity).init(alloc),
             .bots = std.AutoHashMap(i32, u32).init(alloc),
             .tag_table = mc.TagRegistry.init(alloc, &self.str_store),
+            .webserv = .init(alloc),
         };
         try self.reg.addUserItemCategories(std.fs.cwd(), "item_sort.json");
         return self;

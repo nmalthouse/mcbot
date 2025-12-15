@@ -6,9 +6,7 @@ Linux only because epoll() is used.
 ## Running:
         # Install zig version 0.15.2
         # make sure you have the following libraries installed system-wide:
-        # libepoxy
-        # sdl2
-        # freetype
+        # lua
         # 
         # Setup a 1.21.3 Minecraft server and ensure the following is set in server.properties:
         # online-mode=false
@@ -16,6 +14,9 @@ Linux only because epoll() is used.
         git clone https://github.com/nmalthouse/mcbot.git
         cd mcbot
         git submodule update --init --recursive
+        cd ratgraph
+        ./setup_libs.sh
+        cd ..
         zig build run
 
 The file bot_config.lua sets port, ip, and bots that will be added.

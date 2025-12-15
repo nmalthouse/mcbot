@@ -1632,7 +1632,6 @@ pub const TagRegistry = struct {
     }
 
     pub fn addTag(self: *Self, tag_ident: []const u8, tag_name: []const u8, id_list: []const u32) !void {
-        std.debug.print("{s}, {s}\n", .{ tag_ident, tag_name });
         const r = try self.tags.getOrPut(try self.strings.store(tag_ident));
         if (!r.found_existing) {
             r.value_ptr.* = std.StringHashMap(std.ArrayList(u32)).init(self.alloc);

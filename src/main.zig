@@ -27,6 +27,8 @@ const Lua = graph.Lua;
 const parseSwitch = @import("parseSwitch.zig").parseSwitch;
 const drawThread = @import("draw.zig").drawThread;
 
+const http = @import("http.zig");
+
 pub const std_options: std.Options = .{
     .log_level = .debug,
     .logFn = myLogFn,
@@ -428,6 +430,9 @@ pub const LuaApi = struct {
             defer self.bo.modify_mutex.unlock();
             var ar = std.array_list.Managed(u8).init(self.world.alloc);
             ar.appendSlice(p) catch unreachable;
+
+            self.world.webserv.sendCom(.{ .kind = "bot", .id = self.bo.index_id, .data = ar.items }) catch {};
+
             errc(actions.append(.{ .chat = .{ .str = ar, .is_command = false } })) orelse return 0;
 
             return 0;
@@ -1860,6 +1865,8 @@ pub fn main() !void {
         const draw_thread = try std.Thread.spawn(.{}, drawThread, .{ alloc, world });
         draw_thread.detach();
     }
+
+    _ = try std.Thread.spawn(.{}, http.serverThread, .{&world.webserv});
 
     var bps_timer = try std.time.Timer.start();
     var bytes_read: usize = 0;
