@@ -39,30 +39,31 @@ pub fn loadBufferIntoFunction(self: *Self, buf: []const u8, fn_name: []const u8)
 
 pub fn loadAndRunFile(self: *Self, filename: []const u8) void {
     lua.lua_pushcfunction(self.state, handleError);
+    defer lua.lua_pop(self.state, 1); //pushCFunction
 
     const lf = lua.luaL_loadfilex(self.state, zstring(filename), "bt");
-    switch (lf) {
-        else => {
-            std.debug.print("Unknown lua error in loadAndRunFile()\n", .{});
-            return;
-        },
-        c.LUA_OK => {},
-        c.LUA_ERRSYNTAX => {
-            std.debug.print("LUA_ERRSYNTAX\n", .{});
-            return;
-        },
-        c.LUA_ERRMEM => {
-            std.debug.print("LUA_ERRMEM\n", .{});
-            return;
-        },
-        c.LUA_ERRFILE => {
-            std.debug.print("LUA_ERRFILE\n", .{});
-            return;
-        },
+    if (lf != c.LUA_OK) {
+        std.debug.print("loadAndRunFile error for script {s}\n", .{filename});
+        switch (lf) {
+            c.LUA_OK => {},
+            else => {
+                std.debug.print("Unknown lua error in loadAndRunFile()\n", .{});
+            },
+            c.LUA_ERRSYNTAX => {
+                std.debug.print("LUA_ERRSYNTAX\n", .{});
+            },
+            c.LUA_ERRMEM => {
+                std.debug.print("LUA_ERRMEM\n", .{});
+            },
+            c.LUA_ERRFILE => {
+                std.debug.print("LUA_ERRFILE\n", .{});
+            },
+        }
+        checkErrorTb(self.state, lf);
+        return;
     }
     const err = lua.lua_pcallk(self.state, 0, 0, -2, 0, null);
     checkErrorTb(self.state, err);
-    lua.lua_pop(self.state, 1); //pushCFunction
 }
 
 pub fn callLuaFunctionEx(self: *Self, fn_name: []const u8, nargs: c_int, nres: c_int) !void {
@@ -80,7 +81,6 @@ pub fn callLuaFunction(self: *Self, fn_name: []const u8) !void {
 }
 
 pub fn reg(self: *Self, name: [*c]const u8, fn_: ?*const fn (Ls) callconv(.c) c_int) void {
-    std.debug.print("adding lua {s}\n", .{name});
     lua.lua_register(self.state, name, fn_);
 }
 

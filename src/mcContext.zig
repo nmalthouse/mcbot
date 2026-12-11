@@ -238,6 +238,8 @@ pub const McWorld = struct {
         self.tag_table.deinit();
         self.reg.deinit();
         self.str_store.deinit();
+
+        self.alloc.destroy(self);
     }
 
     pub fn addBot(self: *Self, bot: Bot, index_id: u32) !void {

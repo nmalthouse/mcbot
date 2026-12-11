@@ -61,7 +61,7 @@ function loop()
             local above_pos = f:add(Vec3:New(0,1,0))
             local above = blockInfo(above_pos)
             if b.name == "farmland" then
-                print(above.name, above.state.age)
+                --print(above.name, above.state.age)
                 if crops[above.name] ~= nil and crops[above.name].age == above.state.age then keep = true end
             end
             if keep then
@@ -94,7 +94,7 @@ function loop()
         local nearby_items = findNearbyItemsId(3)
         for _, near_id in ipairs(nearby_items) do
             if doesEntityExist(near_id) then
-                _ = pcall(gotoCoord, getEntityPos(near_id), 1.2)
+                 pcall(gotoCoord, getEntityPos(near_id), 1.2)
             end
             sleepms(500)
         end

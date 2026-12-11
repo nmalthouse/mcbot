@@ -1160,6 +1160,7 @@ pub const ChunkMap = struct {
 
     pub fn removeChunkColumn(self: *Self, cx: i32, cz: i32, owner_id: u32) !void {
         self.rw_lock.lockUncancelable(self.io);
+        defer self.rw_lock.unlock(self.io);
         if (self.x.getPtr(cx)) |zw| {
             if (zw.getPtr(cz)) |cc| {
                 cc.owners.unset(owner_id);
@@ -1171,7 +1172,6 @@ pub const ChunkMap = struct {
                 }
             }
         }
-        self.rw_lock.unlock(self.io);
     }
 
     /// Tests if the current chunk is loaded and owned
@@ -1234,9 +1234,7 @@ pub const ChunkMap = struct {
         return true;
     }
 
-    pub fn getBlock(self: *Self, pos: V3i) ?BLOCK_ID_INT {
-        self.rw_lock.lockSharedUncancelable(self.io);
-        defer self.rw_lock.unlockShared(self.io);
+    pub fn getBlockLockOwned(self: *Self, pos: V3i) ?BLOCK_ID_INT {
         const ch = self.getChunkCoord(pos);
         if (pos.y < self.y_offset) return null;
 
@@ -1274,6 +1272,12 @@ pub const ChunkMap = struct {
         }
     }
 
+    pub fn getBlock(self: *Self, pos: V3i) ?BLOCK_ID_INT {
+        self.rw_lock.lockSharedUncancelable(self.io);
+        defer self.rw_lock.unlockShared(self.io);
+        return self.getBlockLockOwned(pos);
+    }
+
     pub fn setBlockChunk(self: *Self, chunk_pos: V3i, rel_pos: V3i, id: BLOCK_ID_INT) !void {
         self.rw_lock.lockUncancelable(self.io);
         defer self.rw_lock.unlock(self.io);
@@ -1292,8 +1296,11 @@ pub const ChunkMap = struct {
     }
 
     pub fn setBlock(self: *Self, pos: V3i, id: BLOCK_ID_INT) !void {
+        std.debug.print("start set\n", .{});
         self.rw_lock.lockUncancelable(self.io);
+        std.debug.print("locked\n", .{});
         defer self.rw_lock.unlock(self.io);
+        defer std.debug.print("unlock\n", .{});
         {
             const co = self.getChunkCoord(pos);
             try self.addNotify(co.x, co.z);

@@ -122,7 +122,7 @@ function findTreeAndChop()
         local nearby_items = findNearbyItemsId(item_range)
         for _, near_id in ipairs(nearby_items) do
             if doesEntityExist(near_id) then
-                _ = pcall(gotoCoord, getEntityPos(near_id), 1.2)
+                pcall(gotoCoord, getEntityPos(near_id), 1.2)
             end
             sleepms(500)
         end
@@ -229,7 +229,7 @@ function loop()
             gotoCoord(ch.pos, 3)
             local nearby_items = findNearbyItemsId(item_range)
             for _, near_id in ipairs(nearby_items) do
-                if doesEntityExist(near_id) then _ = pcall(gotoCoord, getEntityPos(near_id), 1.3) end
+                if doesEntityExist(near_id) then  pcall(gotoCoord, getEntityPos(near_id), 1.3) end
                 sleepms(500)
             end
 

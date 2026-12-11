@@ -31,8 +31,6 @@ const DrawStuff = struct {
     const RebuildContext = struct {
         ready: std.array_list.Managed(RebuildItem),
         ready_mutex: std.Io.Mutex = .init,
-
-        should_exit_mutex: std.Io.Mutex = .init, //once the rebuild thread can lock this it will return
     };
 
     const Verts = struct {
@@ -61,29 +59,34 @@ const DrawStuff = struct {
         cubes: Cubes,
     };
 };
-pub fn chunkRebuildThread(alloc: std.mem.Allocator, world: *McWorld, bot1: *Bot, ctx: *DrawStuff.RebuildContext, mc_atlas: anytype) !void {
+pub fn chunkRebuildThread(
+    alloc: std.mem.Allocator,
+    world: *McWorld,
+    bot1: *Bot,
+    ctx: *DrawStuff.RebuildContext,
+    mc_atlas: *const mcBlockAtlas.McAtlas,
+) !void {
+    defer std.debug.print("chunk rebuild exited\n", .{});
     const io = world.io;
     while (true) {
         //TODO render chunk sections instead of chunk columns,
         //test for visibility
         //TODO for now this just spins
-        if (ctx.should_exit_mutex.tryLock()) {
-            ctx.should_exit_mutex.unlock(io);
-            return;
-        }
         //const max_chunk_build_time = std.time.ns_per_s / 8;
         const max_chunk_build_time = std.time.ns_per_s / 20 * 5;
         try io.sleep(.fromNanoseconds(std.time.ns_per_s / 100), .real);
         var chunk_build_timer = std.Io.Timestamp.now(io, .real);
         var num_removed: usize = 0;
-        bot1.modify_mutex.lockUncancelable(io);
+
+        try bot1.modify_mutex.lock(io);
         const dim = bot1.dimension_id;
-        //const pos = bot1.pos;
         bot1.modify_mutex.unlock(io);
+
         const cdata = world.chunkdata(dim);
-        {
-            cdata.rw_lock.lockSharedUncancelable(io);
-            const num_items = cdata.rebuild_notify.items.len;
+        const num_items = blk: {
+            try cdata.rw_lock.lockShared(io);
+            defer cdata.rw_lock.unlockShared(io);
+            const num_item = cdata.rebuild_notify.items.len;
             for (cdata.rebuild_notify.items, 0..) |item, rebuild_i| {
                 const cbt = chunk_build_timer.untilNow(io, .real).toNanoseconds();
                 if (cbt > max_chunk_build_time) {
@@ -93,7 +96,9 @@ pub fn chunkRebuildThread(alloc: std.mem.Allocator, world: *McWorld, bot1: *Bot,
                 defer num_removed += 1;
 
                 var new_verts = std.ArrayList(CubeVert).empty;
+                errdefer new_verts.deinit(alloc);
                 var new_index = std.ArrayList(u32).empty;
+                errdefer new_index.deinit(alloc);
                 var should_delete: bool = false;
 
                 if (cdata.x.get(item.x)) |xx| {
@@ -140,7 +145,7 @@ pub fn chunkRebuildThread(alloc: std.mem.Allocator, world: *McWorld, bot1: *Bot,
                                     const un = graph.GL.normalizeTexRect(mc_atlas.getTextureRec(bid), @as(i32, @intCast(mc_atlas.texture.w)), @as(i32, @intCast(mc_atlas.texture.h)));
                                     const uxx = un.x + un.w;
                                     const uyy = un.y + un.h;
-                                    if (cdata.getBlock(V3i.new(x, y + 1, z)) orelse 0 == 0) {
+                                    if (cdata.getBlockLockOwned(V3i.new(x, y + 1, z)) orelse 0 == 0) {
                                         const ind: u32 = @intCast(new_verts.items.len);
                                         try new_index.appendSlice(alloc, &[6]u32{ ind + 0, ind + 1, ind + 3, ind + 1, ind + 2, ind + 3 });
                                         try new_verts.appendSlice(alloc, &.{
@@ -151,7 +156,7 @@ pub fn chunkRebuildThread(alloc: std.mem.Allocator, world: *McWorld, bot1: *Bot,
                                         });
                                     }
 
-                                    if (cdata.getBlock(V3i.new(x, y - 1, z)) orelse 0 == 0) {
+                                    if (cdata.getBlockLockOwned(V3i.new(x, y - 1, z)) orelse 0 == 0) {
                                         const ind: u32 = @intCast(new_verts.items.len);
                                         try new_index.appendSlice(alloc, &[6]u32{ ind + 0, ind + 1, ind + 3, ind + 1, ind + 2, ind + 3 });
                                         try new_verts.appendSlice(alloc, &.{
@@ -162,7 +167,7 @@ pub fn chunkRebuildThread(alloc: std.mem.Allocator, world: *McWorld, bot1: *Bot,
                                         });
                                     }
 
-                                    if (cdata.getBlock(V3i.new(x + 1, y, z)) orelse 0 == 0) {
+                                    if (cdata.getBlockLockOwned(V3i.new(x + 1, y, z)) orelse 0 == 0) {
                                         const ind: u32 = @intCast(new_verts.items.len);
                                         try new_index.appendSlice(alloc, &[6]u32{ ind + 0, ind + 1, ind + 3, ind + 1, ind + 2, ind + 3 });
                                         try new_index.appendSlice(alloc, &[6]u32{ ind + 0, ind + 1, ind + 3, ind + 1, ind + 2, ind + 3 });
@@ -173,7 +178,7 @@ pub fn chunkRebuildThread(alloc: std.mem.Allocator, world: *McWorld, bot1: *Bot,
                                             cb(fx + sx, fy + sy, fz, uxx, uyy, 1, 0, 0, cc[5], 0, -1, 0, ti),
                                         });
                                     }
-                                    if (cdata.getBlock(V3i.new(x - 1, y, z)) orelse 0 == 0) {
+                                    if (cdata.getBlockLockOwned(V3i.new(x - 1, y, z)) orelse 0 == 0) {
                                         const ind: u32 = @intCast(new_verts.items.len);
                                         try new_index.appendSlice(alloc, &[6]u32{ ind + 0, ind + 1, ind + 3, ind + 1, ind + 2, ind + 3 });
                                         try new_verts.appendSlice(alloc, &.{
@@ -183,7 +188,7 @@ pub fn chunkRebuildThread(alloc: std.mem.Allocator, world: *McWorld, bot1: *Bot,
                                             cb(fx, fy + sy, fz + sz, un.x, uyy, -1, 0, 0, cc[4], 0, 1, 0, ti),
                                         });
                                     }
-                                    if (cdata.getBlock(V3i.new(x, y, z + 1)) orelse 0 == 0) {
+                                    if (cdata.getBlockLockOwned(V3i.new(x, y, z + 1)) orelse 0 == 0) {
                                         const ind: u32 = @intCast(new_verts.items.len);
                                         try new_index.appendSlice(alloc, &[6]u32{ ind + 0, ind + 1, ind + 3, ind + 1, ind + 2, ind + 3 });
                                         try new_verts.appendSlice(alloc, &.{
@@ -193,7 +198,7 @@ pub fn chunkRebuildThread(alloc: std.mem.Allocator, world: *McWorld, bot1: *Bot,
                                             cb(fx + sx, fy + sy, fz + sz, uxx, uyy, 0, 0, 1, cc[1], 1, 0, 0, ti), //0
                                         });
                                     }
-                                    if (cdata.getBlock(V3i.new(x, y, z - 1)) orelse 0 == 0) {
+                                    if (cdata.getBlockLockOwned(V3i.new(x, y, z - 1)) orelse 0 == 0) {
                                         const ind: u32 = @intCast(new_verts.items.len);
                                         try new_index.appendSlice(alloc, &[6]u32{ ind + 0, ind + 1, ind + 3, ind + 1, ind + 2, ind + 3 });
                                         try new_verts.appendSlice(alloc, &.{
@@ -211,37 +216,45 @@ pub fn chunkRebuildThread(alloc: std.mem.Allocator, world: *McWorld, bot1: *Bot,
                         should_delete = true;
                         //TODO NOTIFY REMOVE UNLOADED CHUNK
 
-                        //vert_map.main_mutex.lock(); //Modifying main map
                         //_ = vx.value_ptr.remove(item.y);
                         //vert_map.main_mutex.unlock();
                     }
                 }
-                ctx.ready_mutex.lockUncancelable(io);
-                if (should_delete) {
-                    try ctx.ready.append(.{ .delete = true, .cx = item.x, .cy = item.y });
-                } else {
-                    try ctx.ready.append(.{
-                        .delete = false,
-                        .vertex_array = new_verts,
-                        .index_array = new_index,
-                        .cx = item.x,
-                        .cy = item.y,
-                    });
+                {
+                    try ctx.ready_mutex.lock(io);
+                    defer ctx.ready_mutex.unlock(io);
+                    if (should_delete) {
+                        try ctx.ready.append(.{ .delete = true, .cx = item.x, .cy = item.y });
+                    } else {
+                        try ctx.ready.append(.{
+                            .delete = false,
+                            .vertex_array = new_verts,
+                            .index_array = new_index,
+                            .cx = item.x,
+                            .cy = item.y,
+                        });
+                    }
                 }
-                ctx.ready_mutex.unlock(io);
             }
-            cdata.rw_lock.unlockShared(io);
-            if (num_items > 0) {
-                cdata.rw_lock.lockUncancelable(io);
-                defer cdata.rw_lock.unlock(io);
-                for (0..num_removed) |_| {
-                    _ = cdata.rebuild_notify.orderedRemove(0);
-                }
+            break :blk num_item;
+        };
+        if (num_items > 0) {
+            try cdata.rw_lock.lock(io);
+            defer cdata.rw_lock.unlock(io);
+            for (0..num_removed) |_| {
+                _ = cdata.rebuild_notify.orderedRemove(0);
             }
         }
     }
 }
-pub fn drawThread(alloc: std.mem.Allocator, world: *McWorld) !void {
+
+pub fn drawThread(alloc: std.mem.Allocator, world: *McWorld) std.Io.Cancelable!void {
+    drawThreadErr(alloc, world) catch {
+        return error.Canceled;
+    };
+}
+
+pub fn drawThreadErr(alloc: std.mem.Allocator, world: *McWorld) !void {
     const InvMap = struct {
         default: []const [2]f32,
         generic_9x3: []const [2]f32,
@@ -334,34 +347,36 @@ pub fn drawThread(alloc: std.mem.Allocator, world: *McWorld) !void {
         gctx.end(null);
         win.swap();
     }
-    var draw_inventory = true;
+    var draw_inventory = false;
     var display_caves = false;
 
     var rebuild_ctx = DrawStuff.RebuildContext{
         .ready = std.array_list.Managed(DrawStuff.RebuildItem).init(alloc),
     };
-    rebuild_ctx.should_exit_mutex.lockUncancelable(io);
 
-    const rebuild_thread = try std.Thread.spawn(.{}, chunkRebuildThread, .{
+    var rebuild_thread = try io.concurrent(chunkRebuildThread, .{
         alloc,
         world,
         bot1,
         &rebuild_ctx,
         &mc_atlas,
     });
-    defer rebuild_thread.join();
+    defer rebuild_thread.cancel(io) catch {};
     defer { //This must happend before rebuild_thread tries to join
-        rebuild_ctx.should_exit_mutex.unlock(io);
         rebuild_ctx.ready_mutex.lockUncancelable(io);
         rebuild_ctx.ready.deinit();
     }
+
     //const ts = 30;
 
     //graph.c.glPolygonMode(graph.c.GL_FRONT_AND_BACK, graph.c.GL_LINE);
     while (!win.should_exit) {
-        bot1.modify_mutex.lockUncancelable(io);
+        try io.checkCancel();
+
+        try bot1.modify_mutex.lock(io);
         const dim_id = bot1.dimension_id;
         bot1.modify_mutex.unlock(io);
+
         gctx.begin(0x467b8cff, win.screen_dimensions.toF());
         cubes.clear();
         win.pumpEvents(.poll);
@@ -386,7 +401,7 @@ pub fn drawThread(alloc: std.mem.Allocator, world: *McWorld) !void {
             }
         }
         {
-            world.entities_mutex.lockUncancelable(io);
+            try world.entities_mutex.lock(io);
             defer world.entities_mutex.unlock(io);
             var e_it = world.entities.valueIterator();
             while (e_it.next()) |e| {
@@ -403,6 +418,7 @@ pub fn drawThread(alloc: std.mem.Allocator, world: *McWorld) !void {
         //}
 
         if (draw_nodes and astar_ctx_mutex.tryLock()) {
+            defer astar_ctx_mutex.unlock(io);
             var it = astar_ctx.openq.iterator();
             while (it.next()) |item| {
                 try cubes.cubeExtra(
@@ -437,7 +453,6 @@ pub fn drawThread(alloc: std.mem.Allocator, world: *McWorld) !void {
                 try fbs.print("{d} {d}: {d}", .{ H, item.G, item.G + H });
                 try drawTextCube(&win, &gctx, cmatrix, &cubes, vv, graph.Rec(0, 0, 0, 0), fbs.buffered(), tp);
             }
-            astar_ctx_mutex.unlock(io);
         }
 
         if (world.chunkdata(dim_id).rw_lock.tryLockShared(io)) {
@@ -471,8 +486,8 @@ pub fn drawThread(alloc: std.mem.Allocator, world: *McWorld) !void {
                         .y = @as(i32, @intFromFloat(@floor(point[1]))),
                         .z = @as(i32, @intFromFloat(@floor(point[2]))),
                     };
-                    if (world.chunkdata(dim_id).getBlock(pi)) |block| {
-                        const cam_pos = world.chunkdata(dim_id).getBlock(V3f.fromZa(camera.pos).toIFloor()) orelse 0;
+                    if (world.chunkdata(dim_id).getBlockLockOwned(pi)) |block| {
+                        const cam_pos = world.chunkdata(dim_id).getBlockLockOwned(V3f.fromZa(camera.pos).toIFloor()) orelse 0;
                         if (block != 0 and cam_pos == 0) {
                             try cubes.cubeExtra(
                                 @as(f32, @floatFromInt(pi.x)),
@@ -491,10 +506,9 @@ pub fn drawThread(alloc: std.mem.Allocator, world: *McWorld) !void {
                             }
 
                             if (win.mouse.left == .rising) {
-                                bot1.modify_mutex.lockUncancelable(io);
+                                try bot1.modify_mutex.lock(io);
+                                defer bot1.modify_mutex.unlock(io);
                                 bot1.action_index = null;
-
-                                bot1.modify_mutex.unlock(io);
                             }
                             if (win.mouse.right == .rising) {
                                 std.debug.print("DOING THE FLOOD\n", .{});
@@ -544,7 +558,7 @@ pub fn drawThread(alloc: std.mem.Allocator, world: *McWorld) !void {
         }
 
         {
-            bot1.modify_mutex.lockUncancelable(io);
+            try bot1.modify_mutex.lock(io);
             defer bot1.modify_mutex.unlock(io);
             if (bot1.pos) |bpos| {
                 if (!position_synced) {
@@ -607,9 +621,9 @@ pub fn drawThread(alloc: std.mem.Allocator, world: *McWorld) !void {
 
         graph.gl.Clear(graph.gl.DEPTH_BUFFER_BIT);
         if (draw_inventory) {
-            bot1.modify_mutex.lockUncancelable(io);
+            try bot1.modify_mutex.lock(io);
             defer bot1.modify_mutex.unlock(io);
-            world.entities_mutex.lockUncancelable(io);
+            try world.entities_mutex.lock(io);
             defer world.entities_mutex.unlock(io);
             const area = graph.Rec(0, 0, @divTrunc(win.screen_dimensions.x, 3), @divTrunc(win.screen_dimensions.x, 3));
             const invtexrec = graph.Rec(0, 0, 176, 166);

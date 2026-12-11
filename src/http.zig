@@ -80,7 +80,13 @@ pub const Context = struct {
     }
 };
 
-pub fn serverThread(ctx: *Context) !void {
+pub fn serverThread(ctx: *Context) std.Io.Cancelable!void {
+    serverThreadErr(ctx) catch {
+        return error.Canceled;
+    };
+}
+
+pub fn serverThreadErr(ctx: *Context) !void {
     const addr: std.Io.net.IpAddress = try .parseLiteral("0.0.0.0:8080");
 
     var serv = try addr.listen(ctx.io, .{ .reuse_address = true });
@@ -112,7 +118,7 @@ pub fn serverThread(ctx: *Context) !void {
                 //try con.ws.?.writeMessage("Hello from websocket", .text);
 
                 {
-                    ctx.mutex.lockUncancelable(ctx.io);
+                    try ctx.mutex.lock(ctx.io);
                     defer ctx.mutex.unlock(ctx.io);
                     if (ctx.con) |cc| {
                         cc.deinit(ctx.io);

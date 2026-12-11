@@ -667,6 +667,7 @@ pub const LuaApi = struct {
                 const pos = self.bo.getPos();
                 self.pathctx.reset(self.bo.dimension_id) catch |E| break :B E;
                 const did = self.bo.dimension_id;
+                //TODO deadlock potential
                 self.bo.modify_mutex.unlock(self.io);
                 const wp = self.world.getNearestSignWaypoint(did, str, pos.toI()) orelse {
                     log.warn("Can't find waypoint: {s}", .{str});
@@ -1396,9 +1397,11 @@ pub fn updateLoop(exit_mutex: *std.Io.Mutex, bo: *Bot, arena_alloc: std.mem.Allo
             return;
         }
 
-        bo.modify_mutex.lockUncancelable(bo.io);
-        bo.update(dt, 1);
-        bo.modify_mutex.unlock(bo.io);
+        {
+            bo.modify_mutex.lockUncancelable(bo.io);
+            defer bo.modify_mutex.unlock(bo.io);
+            bo.update(dt, 1);
+        }
         var serv_writer = (std.Io.net.Stream{ .socket = .{ .handle = bo.fd, .address = undefined } }).writer(io, &write_buf);
         var bp = mc.PacketCtx{
             .packet = try mc.Packet.init(arena_alloc, bo.compression_threshold),
@@ -1871,12 +1874,23 @@ pub fn main(init: std.process.Init) !void {
     var tb = PacketParse{ .buf = .empty, .alloc = alloc };
     defer tb.buf.deinit(alloc);
 
+    var draw_thread: ?std.Io.Future(std.Io.Cancelable!void) = null;
+    defer {
+        std.debug.print("called the draw_thread shit\n", .{});
+        if (draw_thread) |*dth| {
+            std.debug.print("canceling\n", .{});
+            dth.cancel(io) catch {};
+            std.debug.print("cancled\n", .{});
+        }
+    }
     if (args.draw != null) {
-        const draw_thread = try std.Thread.spawn(.{}, drawThread, .{ alloc, world });
-        draw_thread.detach();
+        draw_thread = try io.concurrent(drawThread, .{ alloc, world });
     }
 
-    _ = try std.Thread.spawn(.{}, http.serverThread, .{&world.webserv});
+    var group = std.Io.Group.init;
+    defer group.cancel(io);
+
+    try group.concurrent(io, http.serverThread, .{&world.webserv});
 
     var bps_timer = std.Io.Timestamp.now(io, .real);
     var bytes_read: usize = 0;
@@ -1999,8 +2013,11 @@ pub fn main(init: std.process.Init) !void {
                             }
                         },
                         .draw => {
-                            const draw_thread = try std.Thread.spawn(.{}, drawThread, .{ alloc, world });
-                            draw_thread.detach();
+                            if (draw_thread) |*dth| {
+                                dth.cancel(io) catch {};
+                                draw_thread = null;
+                            }
+                            draw_thread = try io.concurrent(drawThread, .{ alloc, world });
                         },
                         .query => { //query the tag table, "query ?namespace ?tag"
                             if (itt.next()) |tag_type| {
@@ -2120,4 +2137,5 @@ pub fn main(init: std.process.Init) !void {
             }
         }
     }
+    std.debug.print("out of the loop\n", .{});
 }

@@ -10,8 +10,9 @@ end
 function dumpTable (o)
    if type(o) == 'table' then
       local s = '{ '
+      local k = nil
       for k,v in pairs(o) do
-         if type(k) ~= 'number' then k = '"'..k..'"' end
+         if type(k) ~= 'number' then local k = '"'..k..'"' end
          s = s .. '['..k..'] = ' .. dumpTable(v) .. ','
       end
       return s .. '} '
