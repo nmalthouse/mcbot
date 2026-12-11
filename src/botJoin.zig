@@ -10,15 +10,16 @@ const McWorld = mcTypes.McWorld;
 
 pub fn botJoin(alloc: std.mem.Allocator, bot_name: []const u8, script_name: ?[]const u8, ip: []const u8, port: u16, version_id: i32, world: *McWorld) !Bot {
     const log = std.log.scoped(.parsing);
-    var bot1 = try Bot.init(alloc, bot_name, script_name);
+    var bot1 = try Bot.init(alloc, bot_name, script_name, world.io);
     errdefer bot1.deinit();
-    const s = try std.net.tcpConnectToHost(alloc, ip, port);
-    bot1.fd = s.handle;
+    const addr = try std.Io.net.IpAddress.parse(ip, port);
+    const s = try addr.connect(world.io, .{ .mode = .stream, .protocol = .tcp });
+    bot1.fd = s.socket.handle;
 
     var write_buf: [4096]u8 = undefined;
-    var writer = s.writer(&write_buf);
+    var writer = s.writer(world.io, &write_buf);
 
-    var pctx = mc.PacketCtx{ .packet = try mc.Packet.init(alloc, -1), .server = &writer.interface, .mutex = &bot1.fd_mutex };
+    var pctx = mc.PacketCtx{ .packet = try mc.Packet.init(alloc, -1), .server = &writer.interface, .mutex = &bot1.fd_mutex, .io = world.io };
     defer pctx.packet.deinit();
     try pctx.setProtocol(ip, port, version_id);
     try pctx.loginStart(bot1.name);
@@ -29,16 +30,16 @@ pub fn botJoin(alloc: std.mem.Allocator, bot_name: []const u8, script_name: ?[]c
     var comp_thresh: i32 = -1;
 
     var read_buf: [4096]u8 = undefined;
-    var reader = s.reader(&read_buf);
+    var reader = s.reader(world.io, &read_buf);
     while (bot1.connection_state == .login or bot1.connection_state == .config) {
-        const pd = try mc.recvPacket(alloc, reader.interface(), comp_thresh);
+        const pd = try mc.recvPacket(alloc, &reader.interface, comp_thresh);
         defer alloc.free(pd);
         var fixed_reader: std.Io.Reader = .fixed(pd);
         var parse = mc.PacketParseCtx.init(&fixed_reader, arena_alloc);
         const pid = parse.varInt();
         switch (bot1.connection_state) {
             else => {},
-            .config => switch (@as(Proto.Config_Clientbound, @enumFromInt(pid))) {
+            .config => switch (@as(Proto.Config_Clientbound, @fromBackingInt(@intCast(pid)))) {
                 .select_known_packs => {
                     const d = try Proto.Type_packet_common_select_known_packs.parse(&parse);
                     for (d.packs) |p| {
@@ -96,8 +97,8 @@ pub fn botJoin(alloc: std.mem.Allocator, bot_name: []const u8, script_name: ?[]c
                     const d = try Proto.Config_Clientbound.packets.Type_packet_registry_data.parse(&parse);
                     log.info("Reg data: {s}", .{d.id});
                     if (eql(u8, d.id, "minecraft:dimension_type")) {
-                        world.modify_mutex.lock();
-                        defer world.modify_mutex.unlock();
+                        world.modify_mutex.lockUncancelable(world.io);
+                        defer world.modify_mutex.unlock(world.io);
                         for (d.entries, 0..) |entry, i| {
                             if (entry.i_entries.value) |val| {
                                 const elem = val.compound;
@@ -111,7 +112,7 @@ pub fn botJoin(alloc: std.mem.Allocator, bot_name: []const u8, script_name: ?[]c
                                 if (world.dimension_map.get(name) == null)
                                     try world.dimension_map.put(try world.alloc.dupe(u8, name), new_dim);
                                 if (world.dimensions.get(new_dim.id) == null)
-                                    try world.dimensions.put(new_dim.id, McWorld.Dimension.init(new_dim, alloc));
+                                    try world.dimensions.put(new_dim.id, McWorld.Dimension.init(new_dim, alloc, world.io));
                                 log.info("Adding dimension {s} id:{d}", .{ name, new_dim.id });
                             }
                         }
@@ -128,10 +129,10 @@ pub fn botJoin(alloc: std.mem.Allocator, bot_name: []const u8, script_name: ?[]c
                     return error.disconnectedDuringConfig;
                 },
                 else => {
-                    std.debug.print("CONFIG PACKET {s}\n", .{@tagName(@as(Proto.Config_Clientbound, @enumFromInt(pid)))});
+                    std.debug.print("CONFIG PACKET {s}\n", .{@tagName(@as(Proto.Config_Clientbound, @fromBackingInt(@intCast(pid))))});
                 },
             },
-            .login => switch (@as(Proto.Login_Clientbound, @enumFromInt(pid))) {
+            .login => switch (@as(Proto.Login_Clientbound, @fromBackingInt(@intCast(pid)))) {
                 .cookie_request => {
                     annotateManualParse("1.21.3");
                 },

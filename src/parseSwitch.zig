@@ -23,8 +23,8 @@ pub fn parseSwitch(alloc: std.mem.Allocator, bot1: *Bot, packet_buf: []const u8,
     var arena_allocs = std.heap.ArenaAllocator.init(alloc);
     defer arena_allocs.deinit();
     const arena_alloc = arena_allocs.allocator();
-    bot1.modify_mutex.lock();
-    defer bot1.modify_mutex.unlock();
+    bot1.modify_mutex.lockUncancelable(bot1.io);
+    defer bot1.modify_mutex.unlock(bot1.io);
 
     var reader = blk: {
         var fixed: std.Io.Reader = .fixed(packet_buf);
@@ -52,12 +52,13 @@ pub fn parseSwitch(alloc: std.mem.Allocator, bot1: *Bot, packet_buf: []const u8,
     const P = AutoParse.P;
     const PT = AutoParse.parseType;
 
-    const server_stream = std.net.Stream{ .handle = bot1.fd };
+    const server_stream = std.Io.net.Stream{ .socket = .{ .handle = bot1.fd, .address = undefined } };
 
     var write_buf: [4096]u8 = undefined;
-    var writer = server_stream.writer(&write_buf);
+    var writer = server_stream.writer(bot1.io, &write_buf);
 
     var pctx = mc.PacketCtx{
+        .io = bot1.io,
         .packet = try mc.Packet.init(arena_alloc, bot1.compression_threshold),
         .server = &writer.interface,
         .mutex = &bot1.fd_mutex,
@@ -67,7 +68,7 @@ pub fn parseSwitch(alloc: std.mem.Allocator, bot1: *Bot, packet_buf: []const u8,
         return error.invalidConnectionState;
     const Ap = mc.AutoParseFromEnum.parseFromEnum;
     const Penum = Proto.Play_Clientbound;
-    const penum = @as(Proto.Play_Clientbound, @enumFromInt(pid));
+    const penum = @as(Proto.Play_Clientbound, @fromBackingInt(@intCast(pid)));
     switch (penum) {
         //WORLD specific packets
         .custom_payload => {
@@ -91,7 +92,7 @@ pub fn parseSwitch(alloc: std.mem.Allocator, bot1: *Bot, packet_buf: []const u8,
         //},
         .spawn_entity => {
             const data = try CB.Type_packet_spawn_entity.parse(&parse);
-            const t: Proto.EntityEnum = @enumFromInt(data.type);
+            const t: Proto.EntityEnum = @fromBackingInt(@intCast(data.type));
             log.info("Spawn entity {x} {s} at {d:.2}, {d:.2}, {d:.2}", .{ data.objectUUID, @tagName(t), data.x, data.y, data.z });
             try world.putEntity(bot1, data, data.objectUUID, t);
         },
@@ -106,7 +107,7 @@ pub fn parseSwitch(alloc: std.mem.Allocator, bot1: *Bot, packet_buf: []const u8,
             if (world.modifyEntityLocal(bot1.index_id, data.entityId)) |e| {
                 e.pitch = data.pitch;
                 e.yaw = data.yaw;
-                world.entities_mutex.unlock();
+                world.entities_mutex.unlock(bot1.io);
             }
         },
         .entity_move_look => {
@@ -115,29 +116,29 @@ pub fn parseSwitch(alloc: std.mem.Allocator, bot1: *Bot, packet_buf: []const u8,
                 e.pos = vector.deltaPosToV3f(e.pos, vector.shortV3i.new(data.dX, data.dY, data.dZ));
                 e.pitch = data.pitch;
                 e.yaw = data.yaw;
-                world.entities_mutex.unlock();
+                world.entities_mutex.unlock(bot1.io);
             } else {
                 //std.debug.print("REL MOVELOOK IGNr\n", .{});
             }
         },
         .remove_entity_effect => {
             const d = try Ap(Penum, .remove_entity_effect, &parse);
-            const eff: Proto.EffectEnum = @enumFromInt(d.effectId);
+            const eff: Proto.EffectEnum = @fromBackingInt(@intCast(d.effectId));
             if (d.entityId == bot1.e_id) {
                 bot1.removeEffect(eff);
             }
         },
         .entity_effect => {
             const d = try Ap(Penum, .entity_effect, &parse);
-            const eff: Proto.EffectEnum = @enumFromInt(d.effectId);
+            const eff: Proto.EffectEnum = @fromBackingInt(@intCast(d.effectId));
             if (d.entityId == bot1.e_id) {
                 try bot1.addEffect(eff, d.duration, d.amplifier);
             }
         },
         .update_time => {
             const d = try Ap(Penum, .update_time, &parse);
-            world.modify_mutex.lock();
-            defer world.modify_mutex.unlock();
+            world.modify_mutex.lockUncancelable(bot1.io);
+            defer world.modify_mutex.unlock(bot1.io);
             world.time = d.time;
         },
         .entity_velocity => {
@@ -148,7 +149,7 @@ pub fn parseSwitch(alloc: std.mem.Allocator, bot1: *Bot, packet_buf: []const u8,
             const d = try Ap(Penum, .rel_entity_move, &parse);
             if (world.modifyEntityLocal(bot1.index_id, d.entityId)) |e| {
                 e.pos = vector.deltaPosToV3f(e.pos, shortV3i.new(d.dX, d.dY, d.dZ));
-                world.entities_mutex.unlock();
+                world.entities_mutex.unlock(bot1.io);
             } else {
                 //std.debug.print("REL ENT MOVE IGNOR\n", .{});
             }
@@ -170,7 +171,7 @@ pub fn parseSwitch(alloc: std.mem.Allocator, bot1: *Bot, packet_buf: []const u8,
                 e.pos = V3f.new(data.x, data.y, data.z);
                 //e.pitch = data.pitch;
                 //e.yaw = data.yaw;
-                world.entities_mutex.unlock();
+                world.entities_mutex.unlock(bot1.io);
             }
         },
         .sync_entity_position => {
@@ -183,7 +184,7 @@ pub fn parseSwitch(alloc: std.mem.Allocator, bot1: *Bot, packet_buf: []const u8,
 
                 //e.pitch = data.pitch;
                 //e.yaw = data.yaw;
-                world.entities_mutex.unlock();
+                world.entities_mutex.unlock(bot1.io);
             }
         },
         .entity_metadata => {
@@ -215,11 +216,14 @@ pub fn parseSwitch(alloc: std.mem.Allocator, bot1: *Bot, packet_buf: []const u8,
         },
         .chunk_batch_start => {
             //MARK TIME WE RECIEVE
-            bot1.chunk_batch_info.start_time = std.time.milliTimestamp();
+
+            const ts: std.Io.Timestamp = .now(bot1.io, .real);
+            bot1.chunk_batch_info.start_time = ts.toMilliseconds();
         },
         .chunk_batch_finished => {
             const d = try Ap(Penum, .chunk_batch_finished, &parse);
-            bot1.chunk_batch_info.end_time = std.time.milliTimestamp();
+            const ts: std.Io.Timestamp = .now(bot1.io, .real);
+            bot1.chunk_batch_info.end_time = ts.toMilliseconds();
             const ms_per_chunk: f32 = @as(f32, @floatFromInt(bot1.chunk_batch_info.end_time - bot1.chunk_batch_info.start_time)) / @as(f32, @floatFromInt(d.batchSize));
             const cpt = 25 / ms_per_chunk;
             try pctx.sendAuto(Proto.Play_Serverbound, .chunk_batch_received, .{ .chunksPerTick = cpt });
@@ -399,8 +403,8 @@ pub fn parseSwitch(alloc: std.mem.Allocator, bot1: *Bot, packet_buf: []const u8,
             bot1.view_dist = @as(u8, @intCast(d.simulationDistance));
             bot1.init_status.has_login = true;
             std.debug.print("{s} id:{d}, view_dist: {d}\n", .{ ws.name, ws.dimension, d.viewDistance });
-            world.modify_mutex.lock();
-            defer world.modify_mutex.unlock();
+            world.modify_mutex.lockUncancelable(bot1.io);
+            defer world.modify_mutex.unlock(bot1.io);
             bot1.dimension_id = ws.dimension;
             try pctx.clientInfo("en_US", @intCast(d.viewDistance), 1);
         },
@@ -518,7 +522,7 @@ pub fn parseSwitch(alloc: std.mem.Allocator, bot1: *Bot, packet_buf: []const u8,
                             const ident = try parse.string(null);
                             const num_ids = parse.varInt();
 
-                            var ids = std.ArrayList(u32){};
+                            var ids = std.ArrayList(u32).empty;
                             defer ids.deinit(alloc);
                             try ids.resize(alloc, @as(usize, @intCast(num_ids)));
                             var ni: u32 = 0;

@@ -1,6 +1,6 @@
 const std = @import("std");
 const graph = @import("graph");
-const Lua = graph.Lua;
+const Lua = @import("lua.zig");
 const math = std.math;
 //TODO delete all of this and use zalgebra's generic vector
 //Same goes for ratgraph

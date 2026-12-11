@@ -235,7 +235,7 @@ pub fn parse(
         is_networked_root: bool = false,
     },
 ) ParseError!EntryWithName {
-    const tag = options.tag_type orelse (std.meta.intToEnum(Tag, try reader.takeByte()) catch return error.InvalidNbt);
+    const tag = options.tag_type orelse (std.enums.fromInt(Tag, try reader.takeByte()) orelse return error.InvalidNbt);
 
     const name = if (!options.is_networked_root and options.in_compound and tag != .end) n: {
         const nn = try allocator.alloc(u8, try reader.takeInt(u16, .big));
@@ -264,8 +264,8 @@ pub fn parse(
             break :str .{ .string = string };
         },
         .list => lis: {
-            var entries = Entry.List.Entries{};
-            const @"type" = std.meta.intToEnum(Tag, try reader.takeByte()) catch return error.InvalidNbt;
+            var entries = Entry.List.Entries.empty;
+            const @"type" = std.enums.fromInt(Tag, try reader.takeByte()) orelse return error.InvalidNbt;
 
             // TODO: Handle negatives, ends
             const len = try reader.takeInt(i32, .big);

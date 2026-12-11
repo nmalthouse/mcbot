@@ -20,7 +20,7 @@ const DrawStuff = struct {
     const VertMapT = std.AutoHashMap(i32, VertMapxT);
 
     const RebuildItem = struct {
-        vertex_array: ?std.ArrayList(graph.CubeVert) = null,
+        vertex_array: ?std.ArrayList(CubeVert) = null,
         index_array: ?std.ArrayList(u32) = null,
 
         cx: i32,
@@ -30,9 +30,9 @@ const DrawStuff = struct {
 
     const RebuildContext = struct {
         ready: std.array_list.Managed(RebuildItem),
-        ready_mutex: std.Thread.Mutex = .{},
+        ready_mutex: std.Io.Mutex = .init,
 
-        should_exit_mutex: std.Thread.Mutex = .{}, //once the rebuild thread can lock this it will return
+        should_exit_mutex: std.Io.Mutex = .init, //once the rebuild thread can lock this it will return
     };
 
     const Verts = struct {
@@ -58,40 +58,42 @@ const DrawStuff = struct {
     };
 
     const ChunkVerts = struct {
-        cubes: graph.Cubes,
+        cubes: Cubes,
     };
 };
 pub fn chunkRebuildThread(alloc: std.mem.Allocator, world: *McWorld, bot1: *Bot, ctx: *DrawStuff.RebuildContext, mc_atlas: anytype) !void {
+    const io = world.io;
     while (true) {
         //TODO render chunk sections instead of chunk columns,
         //test for visibility
         //TODO for now this just spins
         if (ctx.should_exit_mutex.tryLock()) {
-            ctx.should_exit_mutex.unlock();
+            ctx.should_exit_mutex.unlock(io);
             return;
         }
         //const max_chunk_build_time = std.time.ns_per_s / 8;
         const max_chunk_build_time = std.time.ns_per_s / 20 * 5;
-        std.Thread.sleep(std.time.ns_per_s / 100);
-        var chunk_build_timer = try std.time.Timer.start();
+        try io.sleep(.fromNanoseconds(std.time.ns_per_s / 100), .real);
+        var chunk_build_timer = std.Io.Timestamp.now(io, .real);
         var num_removed: usize = 0;
-        bot1.modify_mutex.lock();
+        bot1.modify_mutex.lockUncancelable(io);
         const dim = bot1.dimension_id;
         //const pos = bot1.pos;
-        bot1.modify_mutex.unlock();
+        bot1.modify_mutex.unlock(io);
         const cdata = world.chunkdata(dim);
         {
-            cdata.rw_lock.lockShared();
+            cdata.rw_lock.lockSharedUncancelable(io);
             const num_items = cdata.rebuild_notify.items.len;
             for (cdata.rebuild_notify.items, 0..) |item, rebuild_i| {
-                if (chunk_build_timer.read() > max_chunk_build_time) {
+                const cbt = chunk_build_timer.untilNow(io, .real).toNanoseconds();
+                if (cbt > max_chunk_build_time) {
                     num_removed = rebuild_i;
                     break;
                 }
                 defer num_removed += 1;
 
-                var new_verts = std.ArrayList(graph.CubeVert){};
-                var new_index = std.ArrayList(u32){};
+                var new_verts = std.ArrayList(CubeVert).empty;
+                var new_index = std.ArrayList(u32).empty;
                 var should_delete: bool = false;
 
                 if (cdata.x.get(item.x)) |xx| {
@@ -129,7 +131,7 @@ pub fn chunkRebuildThread(alloc: std.mem.Allocator, world: *McWorld, bot1: *Bot,
                                     const fx: f32 = @floatFromInt(x);
                                     const fy: f32 = @floatFromInt(y);
                                     const fz: f32 = @floatFromInt(z);
-                                    const cb = graph.cubeVert;
+                                    const cb = cubeVert;
                                     const sx = 1;
                                     const sy = 1;
                                     const sz = 1;
@@ -214,7 +216,7 @@ pub fn chunkRebuildThread(alloc: std.mem.Allocator, world: *McWorld, bot1: *Bot,
                         //vert_map.main_mutex.unlock();
                     }
                 }
-                ctx.ready_mutex.lock();
+                ctx.ready_mutex.lockUncancelable(io);
                 if (should_delete) {
                     try ctx.ready.append(.{ .delete = true, .cx = item.x, .cy = item.y });
                 } else {
@@ -226,12 +228,12 @@ pub fn chunkRebuildThread(alloc: std.mem.Allocator, world: *McWorld, bot1: *Bot,
                         .cy = item.y,
                     });
                 }
-                ctx.ready_mutex.unlock();
+                ctx.ready_mutex.unlock(io);
             }
-            cdata.rw_lock.unlockShared();
+            cdata.rw_lock.unlockShared(io);
             if (num_items > 0) {
-                cdata.rw_lock.lock();
-                defer cdata.rw_lock.unlock();
+                cdata.rw_lock.lockUncancelable(io);
+                defer cdata.rw_lock.unlock(io);
                 for (0..num_removed) |_| {
                     _ = cdata.rebuild_notify.orderedRemove(0);
                 }
@@ -244,15 +246,17 @@ pub fn drawThread(alloc: std.mem.Allocator, world: *McWorld) !void {
         default: []const [2]f32,
         generic_9x3: []const [2]f32,
     };
-    const inv_map = try common.readJson(std.fs.cwd(), "inv_map.json", alloc, InvMap);
+    const inv_map = try common.readJson(world.io, std.Io.Dir.cwd(), "inv_map.json", alloc, InvMap);
     defer inv_map.deinit();
+    const io = world.io;
 
-    var win = try graph.SDL.Window.createWindow("Debug mcbot Window", .{}, alloc);
+    var win = try graph.SDL.Window.createWindow("Debug mcbot Window", .{}, alloc, io);
     defer win.destroyWindow();
 
     const mc_atlas = try mcBlockAtlas.buildAtlasGeneric(
         alloc,
-        std.fs.cwd(),
+        io,
+        std.Io.Dir.cwd(),
         "res_pack",
         world.reg.blocks,
         "assets/minecraft/textures/block",
@@ -262,7 +266,8 @@ pub fn drawThread(alloc: std.mem.Allocator, world: *McWorld) !void {
 
     const item_atlas = try mcBlockAtlas.buildAtlasGeneric(
         alloc,
-        std.fs.cwd(),
+        io,
+        std.Io.Dir.cwd(),
         "res_pack",
         world.reg.items,
         "assets/minecraft/textures/item",
@@ -271,12 +276,12 @@ pub fn drawThread(alloc: std.mem.Allocator, world: *McWorld) !void {
     defer item_atlas.deinit(alloc);
 
     var strbuf: [32]u8 = undefined;
-    var fbs = std.io.FixedBufferStream([]u8){ .buffer = &strbuf, .pos = 0 };
+    var fbs = std.Io.Writer.fixed(&strbuf);
 
-    var invtex = try graph.Texture.initFromImgFile(alloc, std.fs.cwd(), "res_pack/assets/minecraft/textures/gui/container/inventory.png", .{ .mag_filter = graph.c.GL_NEAREST });
+    var invtex = try graph.Texture.initFromImgFile(alloc, io, std.Io.Dir.cwd(), "res_pack/assets/minecraft/textures/gui/container/inventory.png", .{ .mag_filter = graph.gl.NEAREST });
     defer invtex.deinit();
 
-    var invtex2 = try graph.Texture.initFromImgFile(alloc, std.fs.cwd(), "res_pack/assets/minecraft/textures/gui/container/shulker_box.png", .{});
+    var invtex2 = try graph.Texture.initFromImgFile(alloc, io, std.Io.Dir.cwd(), "res_pack/assets/minecraft/textures/gui/container/shulker_box.png", .{});
     defer invtex2.deinit();
 
     var camera = graph.Camera3D{};
@@ -289,7 +294,12 @@ pub fn drawThread(alloc: std.mem.Allocator, world: *McWorld) !void {
 
     var position_synced = false;
 
-    var font = try graph.Font.init(alloc, std.fs.cwd(), "ratgraph/asset/fonts/roboto.ttf", 16, .{});
+    var font = try graph.OnlineFont.initFromBuffer(
+        alloc,
+        try std.Io.Dir.cwd().readFileAlloc(io, "ratgraph/asset/fonts/roboto.ttf", alloc, .unlimited),
+        32,
+        .{ .dealloc_buffer = true },
+    );
     defer font.deinit();
 
     const M = graph.SDL.keycodes.Keymod;
@@ -308,20 +318,20 @@ pub fn drawThread(alloc: std.mem.Allocator, world: *McWorld) !void {
     const tp: graph.ImmediateDrawingContext.TextParam = .{ .color = 0xffffffff, .px_size = 16, .font = &font.font };
     //const grass_block_id = world.reg.getBlockFromName("grass_block");
 
-    var gctx = graph.ImmediateDrawingContext.init(alloc);
+    var gctx = try graph.ImmediateDrawingContext.init(alloc, &win.shaderctx);
     defer gctx.deinit();
-    var cubes = graph.Cubes.init(alloc, mc_atlas.texture, graph.ImmediateDrawingContext.textured_tri_3d_shader);
+    var cubes = Cubes.init(alloc, mc_atlas.texture, graph.ImmediateDrawingContext.textured_tri_3d_shader);
     defer cubes.deinit();
 
-    var astar_ctx_mutex: std.Thread.Mutex = .{};
+    var astar_ctx_mutex: std.Io.Mutex = .init;
     var astar_ctx = astar.AStarContext.init(alloc, world, bot1.dimension_id);
     defer astar_ctx.deinit();
     {
-        try gctx.begin(0x263556ff, win.screen_dimensions.toF());
+        gctx.begin(0x263556ff, win.screen_dimensions.toF());
         win.pumpEvents(.poll);
-        graph.c.glClear(graph.c.GL_DEPTH_BUFFER_BIT);
+        graph.gl.Clear(graph.gl.DEPTH_BUFFER_BIT);
         gctx.text(.{ .x = 40, .y = 30 }, "LOADING CHUNKS", tp);
-        try gctx.end(null);
+        gctx.end(null);
         win.swap();
     }
     var draw_inventory = true;
@@ -330,7 +340,7 @@ pub fn drawThread(alloc: std.mem.Allocator, world: *McWorld) !void {
     var rebuild_ctx = DrawStuff.RebuildContext{
         .ready = std.array_list.Managed(DrawStuff.RebuildItem).init(alloc),
     };
-    rebuild_ctx.should_exit_mutex.lock();
+    rebuild_ctx.should_exit_mutex.lockUncancelable(io);
 
     const rebuild_thread = try std.Thread.spawn(.{}, chunkRebuildThread, .{
         alloc,
@@ -341,18 +351,18 @@ pub fn drawThread(alloc: std.mem.Allocator, world: *McWorld) !void {
     });
     defer rebuild_thread.join();
     defer { //This must happend before rebuild_thread tries to join
-        rebuild_ctx.should_exit_mutex.unlock();
-        rebuild_ctx.ready_mutex.lock();
+        rebuild_ctx.should_exit_mutex.unlock(io);
+        rebuild_ctx.ready_mutex.lockUncancelable(io);
         rebuild_ctx.ready.deinit();
     }
     //const ts = 30;
 
     //graph.c.glPolygonMode(graph.c.GL_FRONT_AND_BACK, graph.c.GL_LINE);
     while (!win.should_exit) {
-        bot1.modify_mutex.lock();
+        bot1.modify_mutex.lockUncancelable(io);
         const dim_id = bot1.dimension_id;
-        bot1.modify_mutex.unlock();
-        try gctx.begin(0x467b8cff, win.screen_dimensions.toF());
+        bot1.modify_mutex.unlock(io);
+        gctx.begin(0x467b8cff, win.screen_dimensions.toF());
         cubes.clear();
         win.pumpEvents(.poll);
         camera.updateDebugMove(.{
@@ -365,7 +375,7 @@ pub fn drawThread(alloc: std.mem.Allocator, world: *McWorld) !void {
             .mouse_delta = win.mouse.delta,
             .scroll_delta = win.mouse.wheel_delta.y,
         });
-        const cmatrix = camera.getMatrix(3840.0 / 2160.0, 0.1, 100000);
+        const cmatrix = camera.getMatrix(3840.0 / 2160.0);
 
         for (win.keys.slice()) |key| {
             switch (testmap.getWithMod(key.key_id, 0) orelse continue) {
@@ -376,8 +386,8 @@ pub fn drawThread(alloc: std.mem.Allocator, world: *McWorld) !void {
             }
         }
         {
-            world.entities_mutex.lock();
-            defer world.entities_mutex.unlock();
+            world.entities_mutex.lockUncancelable(io);
+            defer world.entities_mutex.unlock(io);
             var e_it = world.entities.valueIterator();
             while (e_it.next()) |e| {
                 try drawTextCube(&win, &gctx, cmatrix, &cubes, e.pos, mc_atlas.getTextureRec(88), @tagName(e.kind), tp);
@@ -404,7 +414,7 @@ pub fn drawThread(alloc: std.mem.Allocator, world: *McWorld) !void {
                     0.6,
                     mc_atlas.getTextureRec(1),
                     0,
-                    [_]u32{0xcb41dbff} ** 6,
+                    @splat(0xcb41dbff),
                 );
             }
             var cit = astar_ctx.closed.valueIterator();
@@ -420,18 +430,18 @@ pub fn drawThread(alloc: std.mem.Allocator, world: *McWorld) !void {
                     0.6,
                     mc_atlas.getTextureRec(1),
                     0,
-                    [_]u32{0xff0000ff} ** 6,
+                    @splat(0xff0000ff),
                 );
-                fbs.reset();
+                _ = fbs.consumeAll();
                 const H = item.H * 20;
-                try fbs.writer().print("{d} {d}: {d}", .{ H, item.G, item.G + H });
-                try drawTextCube(&win, &gctx, cmatrix, &cubes, vv, graph.Rec(0, 0, 0, 0), fbs.getWritten(), tp);
+                try fbs.print("{d} {d}: {d}", .{ H, item.G, item.G + H });
+                try drawTextCube(&win, &gctx, cmatrix, &cubes, vv, graph.Rec(0, 0, 0, 0), fbs.buffered(), tp);
             }
-            astar_ctx_mutex.unlock();
+            astar_ctx_mutex.unlock(io);
         }
 
-        if (world.chunkdata(dim_id).rw_lock.tryLockShared()) {
-            defer world.chunkdata(dim_id).rw_lock.unlockShared();
+        if (world.chunkdata(dim_id).rw_lock.tryLockShared(io)) {
+            defer world.chunkdata(dim_id).rw_lock.unlockShared(io);
             {
                 //Camera raycast to block
                 const point_start = camera.pos;
@@ -473,7 +483,7 @@ pub fn drawThread(alloc: std.mem.Allocator, world: *McWorld) !void {
                                 1.1,
                                 mc_atlas.getTextureRec(1),
                                 0,
-                                [_]u32{0xcb41db66} ** 6,
+                                @splat(0xcb41db66),
                             );
                             if (win.keyHigh(.LSHIFT)) {
                                 const center = win.screen_dimensions.toF().smul(0.5);
@@ -481,10 +491,10 @@ pub fn drawThread(alloc: std.mem.Allocator, world: *McWorld) !void {
                             }
 
                             if (win.mouse.left == .rising) {
-                                bot1.modify_mutex.lock();
+                                bot1.modify_mutex.lockUncancelable(io);
                                 bot1.action_index = null;
 
-                                bot1.modify_mutex.unlock();
+                                bot1.modify_mutex.unlock(io);
                             }
                             if (win.mouse.right == .rising) {
                                 std.debug.print("DOING THE FLOOD\n", .{});
@@ -498,7 +508,7 @@ pub fn drawThread(alloc: std.mem.Allocator, world: *McWorld) !void {
         }
 
         if (rebuild_ctx.ready_mutex.tryLock()) {
-            defer rebuild_ctx.ready_mutex.unlock();
+            defer rebuild_ctx.ready_mutex.unlock(io);
             for (rebuild_ctx.ready.items) |rd| {
                 const vx = try vert_map.map.getOrPut(rd.cx);
                 if (!vx.found_existing) {
@@ -506,7 +516,7 @@ pub fn drawThread(alloc: std.mem.Allocator, world: *McWorld) !void {
                 }
                 const vz = try vx.value_ptr.getOrPut(rd.cy);
                 if (!vz.found_existing) {
-                    vz.value_ptr.cubes = graph.Cubes.init(alloc, mc_atlas.texture, graph.ImmediateDrawingContext.textured_tri_3d_shader);
+                    vz.value_ptr.cubes = Cubes.init(alloc, mc_atlas.texture, graph.ImmediateDrawingContext.textured_tri_3d_shader);
                 }
                 if (rd.delete) {
                     vz.value_ptr.cubes.deinit();
@@ -534,8 +544,8 @@ pub fn drawThread(alloc: std.mem.Allocator, world: *McWorld) !void {
         }
 
         {
-            bot1.modify_mutex.lock();
-            defer bot1.modify_mutex.unlock();
+            bot1.modify_mutex.lockUncancelable(io);
+            defer bot1.modify_mutex.unlock(io);
             if (bot1.pos) |bpos| {
                 if (!position_synced) {
                     position_synced = true;
@@ -551,7 +561,7 @@ pub fn drawThread(alloc: std.mem.Allocator, world: *McWorld) !void {
                     0.6,
                     mc_atlas.getTextureRec(1),
                     0,
-                    [_]u32{0xcb41dbff} ** 6,
+                    @splat(0xcb41dbff),
                 );
             }
             if (bot1.action_list.items.len > 0) {
@@ -582,7 +592,7 @@ pub fn drawThread(alloc: std.mem.Allocator, world: *McWorld) !void {
                                 0.2,
                                 mc_atlas.getTextureRec(1),
                                 0,
-                                [_]u32{color} ** 6,
+                                @splat(color),
                             );
                         },
                         else => {},
@@ -595,12 +605,12 @@ pub fn drawThread(alloc: std.mem.Allocator, world: *McWorld) !void {
         cubes.draw(graph.za.Mat4.identity(), cmatrix);
         //cubes.draw(win.screen_dimensions, cmatrix);
 
-        graph.c.glClear(graph.c.GL_DEPTH_BUFFER_BIT);
+        graph.gl.Clear(graph.gl.DEPTH_BUFFER_BIT);
         if (draw_inventory) {
-            bot1.modify_mutex.lock();
-            defer bot1.modify_mutex.unlock();
-            world.entities_mutex.lock();
-            defer world.entities_mutex.unlock();
+            bot1.modify_mutex.lockUncancelable(io);
+            defer bot1.modify_mutex.unlock(io);
+            world.entities_mutex.lockUncancelable(io);
+            defer world.entities_mutex.unlock(io);
             const area = graph.Rec(0, 0, @divTrunc(win.screen_dimensions.x, 3), @divTrunc(win.screen_dimensions.x, 3));
             const invtexrec = graph.Rec(0, 0, 176, 166);
             const sx = area.w / invtexrec.w;
@@ -658,7 +668,7 @@ pub fn drawThread(alloc: std.mem.Allocator, world: *McWorld) !void {
                 y += px_per_line;
             }
         }
-        try gctx.end(null);
+        gctx.end(null);
         //try ctx.beginDraw(graph.itc(0x2f2f2fff));
         //ctx.drawText(40, 40, "hello", &font, 16, graph.itc(0xffffffff));
         //ctx.endDraw(win.screen_width, win.screen_height);
@@ -704,7 +714,7 @@ fn drawInventory(
         }
     }
 }
-fn drawTextCube(win: *graph.SDL.Window, gctx: *graph.ImmediateDrawingContext, cmatrix: graph.za.Mat4, cubes: *graph.Cubes, pos: V3f, tr: graph.Rect, text: []const u8, tp: graph.ImmediateDrawingContext.TextParam) !void {
+fn drawTextCube(win: *graph.SDL.Window, gctx: *graph.ImmediateDrawingContext, cmatrix: graph.za.Mat4, cubes: *Cubes, pos: V3f, tr: graph.Rect, text: []const u8, tp: graph.ImmediateDrawingContext.TextParam) !void {
     _ = cubes;
     _ = tr;
     //try cubes.cubeVec(pos, .{ .x = 0.5, .y = 0.5, .z = 0.5 }, tr);
@@ -724,3 +734,209 @@ fn drawTextCube(win: *graph.SDL.Window, gctx: *graph.ImmediateDrawingContext, cm
         gctx.text(spos, text, tp);
     }
 }
+pub const CubeVert = packed struct {
+    x: f32,
+    y: f32,
+    z: f32,
+
+    u: f32,
+    v: f32,
+
+    nx: f32,
+    ny: f32,
+    nz: f32,
+
+    color: u32,
+
+    tx: f32 = 0,
+    ty: f32 = 0,
+    tz: f32 = 0,
+    ti: u16,
+};
+
+pub fn cubeVert(x: f32, y: f32, z: f32, u: f32, v: f32, nx: f32, ny: f32, nz: f32, color: u32, tx: f32, ty: f32, tz: f32, ti: u16) CubeVert {
+    return .{
+        .x = x,
+        .y = y,
+        .z = z,
+
+        .u = u,
+        .v = v,
+
+        .nx = nx,
+        .ny = ny,
+        .nz = nz,
+
+        .color = color,
+        .tx = tx,
+        .ty = ty,
+        .tz = tz,
+        .ti = ti,
+    };
+}
+
+pub const Cubes = struct {
+    const Rect = graph.Rect;
+    const za = graph.za;
+    const gl = graph.gl;
+    const GL = graph.GL;
+    const Self = @This();
+    vertices: std.ArrayList(CubeVert),
+    indicies: std.ArrayList(u32),
+    alloc: std.mem.Allocator,
+
+    shader: graph.glID,
+    texture: graph.Texture,
+    vao: c_uint = undefined,
+    vbo: c_uint = undefined,
+    ebo: c_uint = undefined,
+
+    pub fn setData(self: *Self) void {
+        gl.BindVertexArray(self.vao);
+        GL.bufferData(gl.ARRAY_BUFFER, self.vbo, CubeVert, self.vertices.items);
+        GL.bufferData(gl.ELEMENT_ARRAY_BUFFER, self.ebo, u32, self.indicies.items);
+    }
+
+    pub fn drawSimple(b: *Self, view: za.Mat4, model: za.Mat4, shader: graph.glID) void {
+        gl.UseProgram(shader);
+        GL.passUniform(b.shader, "view", view);
+        GL.passUniform(b.shader, "model", model);
+
+        gl.BindVertexArray(b.vao);
+        gl.DrawElements(gl.TRIANGLES, @as(c_int, @intCast(b.indicies.items.len)), gl.UNSIGNED_INT, 0);
+    }
+
+    pub fn draw(b: *Self, view: za.Mat4, model: za.Mat4) void {
+        gl.UseProgram(b.shader);
+        const diffuse_loc = gl.GetUniformLocation(b.shader, "diffuse_texture");
+
+        gl.Uniform1i(diffuse_loc, 0);
+        gl.ActiveTexture(gl.TEXTURE0 + 0);
+        gl.BindTexture(gl.TEXTURE_2D, b.texture.id);
+
+        GL.passUniform(b.shader, "view", view);
+        GL.passUniform(b.shader, "model", model);
+
+        gl.BindVertexArray(b.vao);
+        gl.DrawElements(gl.TRIANGLES, @as(c_int, @intCast(b.indicies.items.len)), gl.UNSIGNED_INT, 0);
+        gl.ActiveTexture(gl.TEXTURE0);
+    }
+
+    pub fn init(alloc: std.mem.Allocator, texture: graph.Texture, shader: graph.glID) @This() {
+        var ret = Self{
+            .alloc = alloc,
+            .vertices = .empty,
+            .indicies = .empty,
+            .texture = texture,
+            .shader = shader,
+        };
+
+        gl.GenVertexArrays(1, @ptrCast(&ret.vao));
+        gl.GenBuffers(1, @ptrCast(&ret.vbo));
+        gl.GenBuffers(1, @ptrCast(&ret.ebo));
+
+        GL.floatVertexAttrib(ret.vao, ret.vbo, 0, 3, CubeVert, "x"); //XYZ
+        GL.floatVertexAttrib(ret.vao, ret.vbo, 1, 2, CubeVert, "u"); //RGBA
+        GL.floatVertexAttrib(ret.vao, ret.vbo, 2, 3, CubeVert, "nx"); //RGBA
+        GL.intVertexAttrib(ret.vao, ret.vbo, 3, 1, CubeVert, "color", gl.UNSIGNED_INT);
+        GL.floatVertexAttrib(ret.vao, ret.vbo, 4, 3, CubeVert, "tx");
+        GL.intVertexAttrib(ret.vao, ret.vbo, 5, 1, CubeVert, "ti", gl.UNSIGNED_SHORT);
+
+        gl.BindVertexArray(ret.vao);
+        GL.bufferData(gl.ARRAY_BUFFER, ret.vbo, CubeVert, ret.vertices.items);
+        GL.bufferData(gl.ELEMENT_ARRAY_BUFFER, ret.ebo, u32, ret.indicies.items);
+        return ret;
+    }
+
+    //pub fn shaded_cube(self: *Self, pos: Vec3f, extents: Vec3f, tr: Rect) !void {
+    //    const p = pos;
+    //    const e = extents;
+    //    const white = charColorToFloat(itc(0xffffffff));
+    //    const u = normalizeTexRect(tr, @as(i32, @intCast(self.texture.w)), @as(i32, @intCast(self.texture.h)));
+    //    try self.vertices.appendSlice(&.{
+    //        vertexTextured(p.x, p.y, p.z, u.x, u.y, white),
+    //        vertexTextured(p.x, p.y, p.z + e.z, u.x, u.y, white),
+    //    });
+    //}
+    pub fn cubeVec(self: *Self, pos: anytype, scale: anytype, tr: Rect) !void {
+        const lcast = std.math.lossyCast;
+        try self.cube(
+            lcast(f32, pos.x),
+            lcast(f32, pos.y),
+            lcast(f32, pos.z),
+            lcast(f32, scale.x),
+            lcast(f32, scale.y),
+            lcast(f32, scale.z),
+            tr,
+            null,
+        );
+    }
+
+    pub fn cube(self: *Self, px: f32, py: f32, pz: f32, sx: f32, sy: f32, sz: f32, tr: Rect, ti: u16) !void {
+        try self.cubeExtra(px, py, pz, sx, sy, sz, tr, ti, @splat(0xffffffff));
+    }
+
+    pub fn cubeExtra(self: *Self, px: f32, py: f32, pz: f32, sx: f32, sy: f32, sz: f32, tr: Rect, ti: u16, colors: ?[6]u32) !void {
+        const tx_w = self.texture.w;
+        const tx_h = self.texture.h;
+        const cc: [6]u32 = colors orelse @splat(0xffffffff);
+        const un = GL.normalizeTexRect(tr, @as(i32, @intCast(tx_w)), @as(i32, @intCast(tx_h)));
+        try self.indicies.appendSlice(self.alloc, &GL.genCubeIndicies(@as(u32, @intCast(self.vertices.items.len))));
+        const nx = sx / tr.w * 512;
+        const ny = sy / tr.h * 512;
+        const nz = sz / tr.w * 512;
+
+        const uxx = (un.x + un.w) * nx;
+        const uyy = (un.y + un.h) * ny;
+        const uzz = (un.x + un.w) * nz;
+        // zig fmt: off
+    try self.vertices.appendSlice(self.alloc, &.{
+        // front
+        cubeVert(px + sx, py + sy, pz, uxx, uyy, 0,0,-1, cc[0], 1,0,0,ti), //0
+        cubeVert(px + sx, py     , pz, uxx, un.y       , 0,0,-1, cc[0], 1,0,0,ti), //1
+        cubeVert(px     , py     , pz, un.x       , un.y       , 0,0,-1, cc[0], 1,0,0,ti), //2
+        cubeVert(px     , py + sy, pz, un.x       , uyy, 0,0,-1, cc[0], 1,0,0,ti), //3
+
+        // back
+        cubeVert(px     , py + sy, pz + sz, un.x       , (un.y + un.h) * ny, 0,0,1, cc[1], 1,0,0,ti), //3
+        cubeVert(px     , py     , pz + sz, un.x       , un.y       , 0,0,1, cc[1], 1,0,0,ti), //2
+        cubeVert(px + sx, py     , pz + sz, (un.x + un.w) * nx, un.y       , 0,0,1, cc[1], 1,0,0,ti), //1
+        cubeVert(px + sx, py + sy, pz + sz, (un.x + un.w) * nx, (un.y + un.h) * ny, 0,0,1, cc[1], 1,0,0,ti), //0
+
+
+        cubeVert(px + sx, py, pz,      uxx,un.x, 0,-1,0,      cc[2], 1,0,0,ti),
+        cubeVert(px + sx, py, pz + sz, uxx,uzz,        0,-1,0,      cc[2], 1,0,0,ti),
+        cubeVert(px     , py, pz + sz, un.x,uzz,             0,-1,0,      cc[2], 1,0,0,ti),
+        cubeVert(px     , py, pz     , un.x,un.y + un.h,      0,-1,0,      cc[2], 1,0,0,ti),
+
+        cubeVert(px     , py + sy, pz     , un.x,un.y ,        0,1,0,   cc[3], 1,0,0,ti),
+        cubeVert(px     , py + sy, pz + sz, un.x,(un.y + un.w) * nz,               0,1,0,   cc[3], 1,0,0,ti),
+        cubeVert(px + sx, py + sy, pz + sz, (un.x + un.w) * nx,(un.y + un.w) * nz,        0,1,0,   cc[3], 1,0,0,ti),
+        cubeVert(px + sx, py + sy, pz, (un.x + un.w) * nx,   un.y  ,  0,1,0,   cc[3], 1,0,0,ti),
+
+        cubeVert(px, py + sy, pz, un.x + un.w,un.y + un.h,   -1,0,0,   cc[4], 0,1,0,ti),
+        cubeVert(px, py , pz, un.x + un.w,un.y,              -1,0,0,   cc[4], 0,1,0,ti),
+        cubeVert(px, py , pz + sz, un.x,un.y,                -1,0,0,   cc[4], 0,1,0,ti),
+        cubeVert(px, py + sy , pz + sz, un.x,un.y + un.h,    -1,0,0,   cc[4], 0,1,0,ti),
+
+        cubeVert(px + sx, py + sy , pz + sz , un.x       ,  un.y + un.h,     1,0,0, cc[5], 0,-1,0,ti),
+        cubeVert(px + sx, py      , pz + sz , un.x       ,  un.y,            1,0,0, cc[5], 0,-1,0,ti),
+        cubeVert(px + sx, py      , pz      , un.x + un.w,  un.y,            1,0,0, cc[5], 0,-1,0,ti),
+        cubeVert(px + sx, py + sy , pz      , un.x + un.w,  un.y + un.h,     1,0,0, cc[5], 0,-1,0,ti),
+
+
+    });
+    // zig fmt: on
+
+    }
+
+    pub fn clear(self: *Self) void {
+        self.vertices.clearRetainingCapacity();
+        self.indicies.clearRetainingCapacity();
+    }
+
+    pub fn deinit(self: *Self) void {
+        self.vertices.deinit(self.alloc);
+        self.indicies.deinit(self.alloc);
+    }
+};

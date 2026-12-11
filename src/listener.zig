@@ -42,7 +42,6 @@ pub const Slot = struct {
         return r;
     }
 };
-pub const fbsT = std.io.FixedBufferStream([]const u8);
 pub const ParseError = error{
     OutOfMemory,
     EndOfStream,
@@ -51,7 +50,7 @@ pub const ParseError = error{
     StreamTooLong,
     ReadFailed,
     WriteFailed,
-} || fbsT.ReadError;
+} || std.Io.Reader.Error;
 
 ///When manually parsing a packet rather than using generated, annotate with this.
 pub fn annotateManualParse(comptime mc_version_str: []const u8) void {
@@ -95,8 +94,9 @@ pub const PacketCtx = struct {
     };
 
     packet: Packet,
-    server: *std.io.Writer,
-    mutex: *std.Thread.Mutex,
+    server: *std.Io.Writer,
+    mutex: *std.Io.Mutex,
+    io: std.Io,
 
     pub fn sendAuto(
         self: *@This(),
@@ -107,14 +107,14 @@ pub const PacketCtx = struct {
         if (LOG_ALL_SENT) {
             std.debug.print("{s}\n", .{@tagName(value)});
         }
-        try self.packet.clear();
+        self.packet.clear();
         try self.packet.packetId(value);
         try to_send.send(&self.packet);
         try self.wr();
     }
 
     pub fn sendManual(self: *@This(), packet_id: anytype, packet: anytype) !void {
-        try self.packet.clear();
+        self.packet.clear();
         try self.packet.packetId(packet_id);
         try packet.send(&self.packet);
         try self.wr();
@@ -125,12 +125,12 @@ pub const PacketCtx = struct {
     }
 
     pub fn wr(self: *@This()) !void {
-        try self.packet.writeToServer(self.server, self.mutex);
+        try self.packet.writeToServer(self.server, self.mutex, self.io);
     }
 
     pub fn useItem(self: *@This(), hand: enum { main, off_hand }, sequence: i32, rotation: Vec2f) !void {
         try self.sendAuto(Proto.Play_Serverbound, .use_item, .{
-            .hand = @as(i32, @intFromEnum(hand)),
+            .hand = @as(i32, @backingInt(hand)),
             .sequence = sequence,
             .rotation = rotation,
         });
@@ -148,9 +148,9 @@ pub const PacketCtx = struct {
         sequence: i32,
     ) !void {
         try self.sendAuto(Play, .block_place, .{
-            .hand = @as(i32, @intFromEnum(hand)),
+            .hand = @as(i32, @backingInt(hand)),
             .location = .{ .x = @intCast(block_pos.x), .y = @intCast(block_pos.y), .z = @intCast(block_pos.z) },
-            .direction = @as(i32, @intFromEnum(face)),
+            .direction = @as(i32, @backingInt(face)),
             .cursorX = cx,
             .cursorY = cy,
             .cursorZ = cz,
@@ -216,7 +216,7 @@ pub const PacketCtx = struct {
             .timestamp = 0,
             .salt = 0,
             .offset = 0,
-            .acknowledged = [_]Play.packets.Type_packet_chat_message.Array_acknowledged{.{ .i_acknowledged = 0 }} ** 3,
+            .acknowledged = @splat(.{ .i_acknowledged = 0 }),
         });
 
         if (len < msg.len)
@@ -233,7 +233,7 @@ pub const PacketCtx = struct {
 
     pub fn playerAction(self: *@This(), status: PlayerActionStatus, block_pos: vector.V3i) !void {
         try self.sendAuto(Proto.Play_Serverbound, .block_dig, .{
-            .status = @as(i32, @intFromEnum(status)),
+            .status = @as(i32, @backingInt(status)),
             .location = .{ .x = @intCast(block_pos.x), .y = @intCast(block_pos.y), .z = @intCast(block_pos.z) },
             .face = 0,
             .sequence = 0,
@@ -337,37 +337,37 @@ pub fn getBitMask(num_bits: usize) u64 {
 pub const Packet = struct {
     const Self = @This();
 
-    buffer: std.array_list.Managed(u8),
+    aw: std.Io.Writer.Allocating,
     comp_thresh: i32 = -1,
 
     pub fn init(alloc: std.mem.Allocator, comp_thresh: i32) !Self {
         const ret = Self{
             .comp_thresh = comp_thresh,
-            .buffer = .init(alloc),
+            .aw = .init(alloc),
         };
 
         return ret;
     }
 
-    pub fn clear(self: *Self) !void {
-        try self.buffer.resize(0);
+    pub fn clear(self: *Self) void {
+        self.aw.clearRetainingCapacity();
     }
 
     pub fn deinit(self: *Self) void {
-        self.buffer.deinit();
+        self.aw.deinit();
     }
 
     pub fn boolean(self: *Self, val: bool) !void {
-        try self.buffer.writer().writeByte(if (val) 0x01 else 0x00);
+        try self.aw.writer.writeByte(if (val) 0x01 else 0x00);
     }
 
     pub fn packetId(self: *Self, val: anytype) !void {
-        try self.varInt(@intFromEnum(val));
+        try self.varInt(@backingInt(val));
     }
 
     pub fn varInt(self: *Self, int: i32) !void {
         var val = toVarInt(int);
-        const wr = self.buffer.writer();
+        const wr = &self.aw.writer;
         _ = try wr.write(val.getSlice());
     }
 
@@ -403,16 +403,16 @@ pub const Packet = struct {
     }
 
     pub fn send_UUID(self: *Self, v: u128) !void {
-        const wr = self.buffer.writer();
+        const wr = &self.aw.writer;
         _ = try wr.writeInt(u128, v, .big);
     }
 
     pub fn send_i8(self: *Self, v: i8) !void {
-        const wr = self.buffer.writer();
+        const wr = &self.aw.writer;
         _ = try wr.writeInt(i8, v, .big);
     }
     pub fn send_i16(self: *Self, v: i16) !void {
-        const wr = self.buffer.writer();
+        const wr = &self.aw.writer;
         _ = try wr.writeInt(i16, v, .big);
     }
 
@@ -423,63 +423,64 @@ pub const Packet = struct {
     }
 
     pub fn slice(self: *Self, sl: []const u8) !void {
-        try self.buffer.appendSlice(sl);
+        try self.aw.writer.writeAll(sl);
     }
 
     pub fn string(self: *Self, str: []const u8) !void {
         try self.varInt(@as(i32, @intCast(str.len)));
-        const wr = self.buffer.writer();
+        const wr = &self.aw.writer;
         _ = try wr.write(str);
     }
 
     pub fn float(self: *Self, f: f32) !void {
-        const wr = self.buffer.writer();
+        const wr = &self.aw.writer;
         _ = try wr.writeInt(u32, @as(u32, @bitCast(f)), .big);
     }
 
     pub fn ubyte(self: *Self, b: u8) !void {
-        const wr = self.buffer.writer();
+        const wr = &self.aw.writer;
         _ = try wr.writeInt(u8, b, .big);
     }
 
     pub fn long(self: *Self, l: i64) !void {
-        const wr = self.buffer.writer();
+        const wr = &self.aw.writer;
         _ = try wr.writeInt(i64, l, .big);
     }
 
     pub fn int32(self: *Self, i: u32) !void {
-        const wr = self.buffer.writer();
+        const wr = &self.aw.writer;
         _ = try wr.writeInt(u32, i, .big);
     }
 
     pub fn double(self: *Self, f: f64) !void {
-        const wr = self.buffer.writer();
+        const wr = &self.aw.writer;
         _ = try wr.writeInt(u64, @as(u64, @bitCast(f)), .big);
     }
 
     pub fn short(self: *Self, val: u16) !void {
-        const wr = self.buffer.writer();
+        const wr = &self.aw.writer;
         _ = try wr.writeInt(u16, val, .big);
     }
 
     pub fn send_i32(self: *Self, val: i32) !void {
-        _ = try self.buffer.writer().writeInt(i32, val, .big);
+        _ = try self.aw.writer.writeInt(i32, val, .big);
     }
 
     pub fn send_i64(self: *Self, val: i64) !void {
-        _ = try self.buffer.writer().writeInt(i64, val, .big);
+        _ = try self.aw.writer.writeInt(i64, val, .big);
     }
 
-    pub fn writeToServer(self: *Self, writer: *std.Io.Writer, mutex: *std.Thread.Mutex) !void {
-        mutex.lock();
-        defer mutex.unlock();
+    pub fn writeToServer(self: *Self, writer: *std.Io.Writer, mutex: *std.Io.Mutex, io: std.Io) !void {
+        mutex.lockUncancelable(io);
+        defer mutex.unlock(io);
         const comp_enable = (self.comp_thresh > -1);
-        var len = toVarInt(@as(i32, @intCast(self.buffer.items.len)) + @as(i32, if (comp_enable) 1 else 0));
+        const buf = self.aw.written();
+        var len = toVarInt(@as(i32, @intCast(buf.len)) + @as(i32, if (comp_enable) 1 else 0));
         _ = try writer.write(len.getSlice());
         if (comp_enable)
             _ = try writer.writeByte(0);
 
-        _ = try writer.write(self.buffer.items[0..]);
+        _ = try writer.write(buf[0..]);
 
         try writer.flush();
     }
@@ -612,18 +613,13 @@ pub const AutoParse = struct {
     ///Generate an enum where the enum values map to the original list so types can be retrieved,
     ///needed instead of a union so that instatiation is not needed when specifing a struct by listing fields, see fn parseType
     fn genTypeListEnum(comptime list: []const TypeItem) type {
-        var enum_fields: [list.len]std.builtin.Type.EnumField = undefined;
+        var names: [list.len][:0]const u8 = undefined;
+        var enum_fields: [list.len]usize = undefined;
         for (list, 0..) |it, i| {
-            enum_fields[i] = .{ .name = it.name, .value = i };
+            enum_fields[i] = i;
+            names[i] = it.name;
         }
-        return @Type(std.builtin.Type{
-            .@"enum" = .{
-                .tag_type = usize,
-                .fields = &enum_fields,
-                .is_exhaustive = true,
-                .decls = &.{},
-            },
-        });
+        return @Enum(usize, .exhaustive, &names, &enum_fields);
     }
 
     pub const Types = genTypeListEnum(&TypeList);
@@ -642,26 +638,15 @@ pub const AutoParse = struct {
         list: []const ParseItem,
     };
     pub fn parseType(comptime parse_items: []const ParseItem) parseTypeReturnType {
-        var struct_fields: [parse_items.len]std.builtin.Type.StructField = undefined;
+        var struct_fields: [parse_items.len]type = undefined;
+        var names: [parse_items.len][:0]const u8 = undefined;
         for (parse_items, 0..) |item, i| {
-            const T = TypeList[@intFromEnum(item.type_)].Type;
-            struct_fields[i] = .{
-                .name = item.name,
-                .type = T,
-                .is_comptime = false,
-                .default_value_ptr = null,
-                .alignment = @alignOf(T),
-            };
+            const T = TypeList[@backingInt(item.type_)].Type;
+            names[i] = item.name;
+            struct_fields[i] = T;
         }
-        return .{ .t = @Type(std.builtin.Type{
-            .@"struct" = .{
-                .layout = .auto,
-                .backing_integer = null,
-                .fields = &struct_fields,
-                .decls = &.{},
-                .is_tuple = false,
-            },
-        }), .list = parse_items };
+
+        return .{ .t = @Struct(.auto, null, &names, &struct_fields, &@splat(std.lang.Type.Struct.FieldAttributes{})), .list = parse_items };
     }
 };
 
@@ -861,16 +846,16 @@ pub const PacketParseCtx = struct {
     pub fn auto(self: *Self, comptime p_type: AutoParse.parseTypeReturnType) p_type.t {
         const r = self.reader;
         var ret: p_type.t = undefined;
-        const info = @typeInfo(p_type.t).@"struct".fields;
+        const info = @typeInfo(p_type.t).@"struct";
         inline for (p_type.list, 0..) |item, i| {
-            @field(ret, info[i].name) = blk: {
+            @field(ret, info.field_names[i]) = blk: {
                 switch (item.type_) {
                     .long, .byte, .ubyte, .short, .ushort, .int, .uuid => {
-                        break :blk self.reader.takeInt(info[i].type, .big) catch unreachable;
+                        break :blk self.reader.takeInt(info.field_types[i], .big) catch unreachable;
                     },
                     .boolean => break :blk (r.takeInt(u8, .big) catch unreachable == 0x1),
                     .string, .chat, .identifier => break :blk self.string(null) catch unreachable,
-                    .float, .double => break :blk self.float(info[i].type),
+                    .float, .double => break :blk self.float(info.field_types[i]),
                     .varInt => break :blk readVarInt(r),
                     .position => break :blk self.position,
                     .V3f => break :blk self.v3f(),
@@ -1083,13 +1068,13 @@ pub const Chunk = struct {
     //owners: std.AutoHashMap(u128, void),
 
     pub fn init(alloc: std.mem.Allocator, section_count: u32) !@This() {
-        var sec = std.ArrayList(ChunkSection){};
+        var sec = std.ArrayList(ChunkSection).empty;
         for (0..section_count) |_| {
             try sec.append(alloc, ChunkSection.init());
         }
         return .{
             .sections = sec,
-            .owners = OwnersT.initEmpty(),
+            .owners = OwnersT.empty,
             //.owners = std.AutoHashMap(u128, void).init(alloc),
         };
     }
@@ -1115,8 +1100,9 @@ pub const ChunkMap = struct {
     y_offset: i32,
 
     //These are used for DrawThread
-    rw_lock: std.Thread.RwLock = .{},
+    rw_lock: std.Io.RwLock = .init,
     rebuild_notify: std.ArrayList(vector.V2i),
+    io: std.Io,
 
     pub fn addNotify(self: *Self, cx: i32, cz: i32) !void {
         var found = false;
@@ -1130,13 +1116,14 @@ pub const ChunkMap = struct {
             try self.rebuild_notify.append(self.alloc, .{ .x = cx, .y = cz });
     }
 
-    pub fn init(alloc: std.mem.Allocator, num_sections: u32, y_offset: i32) Self {
+    pub fn init(alloc: std.mem.Allocator, io: std.Io, num_sections: u32, y_offset: i32) Self {
         return .{
+            .io = io,
             .num_sections = num_sections,
             .y_offset = y_offset,
             .x = XTYPE.init(alloc),
             .alloc = alloc,
-            .rebuild_notify = .{},
+            .rebuild_notify = .empty,
         };
     }
 
@@ -1155,8 +1142,8 @@ pub const ChunkMap = struct {
     }
 
     pub fn removeOwner(self: *Self, owner_id: u32) !void {
-        self.rw_lock.lock();
-        defer self.rw_lock.unlock();
+        self.rw_lock.lockUncancelable(self.io);
+        defer self.rw_lock.unlock(self.io);
         var it = self.x.iterator();
         while (it.next()) |zw_i| {
             var zit = zw_i.value_ptr.iterator();
@@ -1172,7 +1159,7 @@ pub const ChunkMap = struct {
     }
 
     pub fn removeChunkColumn(self: *Self, cx: i32, cz: i32, owner_id: u32) !void {
-        self.rw_lock.lock();
+        self.rw_lock.lockUncancelable(self.io);
         if (self.x.getPtr(cx)) |zw| {
             if (zw.getPtr(cz)) |cc| {
                 cc.owners.unset(owner_id);
@@ -1184,15 +1171,15 @@ pub const ChunkMap = struct {
                 }
             }
         }
-        self.rw_lock.unlock();
+        self.rw_lock.unlock(self.io);
     }
 
     /// Tests if the current chunk is loaded and owned
     /// adds the "owner" to the chunk
     /// returns true if we own this chunk
     pub fn tryOwn(self: *Self, cx: i32, cz: i32, owner_id: u32) !bool {
-        self.rw_lock.lockShared();
-        defer self.rw_lock.unlockShared();
+        self.rw_lock.lockSharedUncancelable(self.io);
+        defer self.rw_lock.unlockShared(self.io);
         if (self.getChunkColumnPtr(cx, cz)) |col| {
             if (col.owners.findFirstSet()) |first| {
                 if (owner_id == first) {
@@ -1205,8 +1192,8 @@ pub const ChunkMap = struct {
     }
 
     pub fn isLoaded(self: *Self, pos: V3i) bool {
-        self.rw_lock.lockShared();
-        defer self.rw_lock.unlockShared();
+        self.rw_lock.lockSharedUncancelable(self.io);
+        defer self.rw_lock.unlockShared(self.io);
         const ch = self.getChunkCoord(pos);
         return self.getChunkColumnPtr(ch.x, ch.z) != null;
     }
@@ -1248,8 +1235,8 @@ pub const ChunkMap = struct {
     }
 
     pub fn getBlock(self: *Self, pos: V3i) ?BLOCK_ID_INT {
-        self.rw_lock.lockShared();
-        defer self.rw_lock.unlockShared();
+        self.rw_lock.lockSharedUncancelable(self.io);
+        defer self.rw_lock.unlockShared(self.io);
         const ch = self.getChunkCoord(pos);
         if (pos.y < self.y_offset) return null;
 
@@ -1288,8 +1275,8 @@ pub const ChunkMap = struct {
     }
 
     pub fn setBlockChunk(self: *Self, chunk_pos: V3i, rel_pos: V3i, id: BLOCK_ID_INT) !void {
-        self.rw_lock.lock();
-        defer self.rw_lock.unlock();
+        self.rw_lock.lockUncancelable(self.io);
+        defer self.rw_lock.unlock(self.io);
         try self.addNotify(chunk_pos.x, chunk_pos.z);
         const world_z = self.x.getPtr(chunk_pos.x) orelse return;
         const column = world_z.getPtr(chunk_pos.z) orelse return;
@@ -1305,8 +1292,8 @@ pub const ChunkMap = struct {
     }
 
     pub fn setBlock(self: *Self, pos: V3i, id: BLOCK_ID_INT) !void {
-        self.rw_lock.lock();
-        defer self.rw_lock.unlock();
+        self.rw_lock.lockUncancelable(self.io);
+        defer self.rw_lock.unlock(self.io);
         {
             const co = self.getChunkCoord(pos);
             try self.addNotify(co.x, co.z);
@@ -1324,8 +1311,8 @@ pub const ChunkMap = struct {
     }
 
     pub fn insertChunkColumn(self: *Self, cx: i32, cz: i32, chunk: Chunk) !void {
-        self.rw_lock.lock();
-        defer self.rw_lock.unlock();
+        self.rw_lock.lockUncancelable(self.io);
+        defer self.rw_lock.unlock(self.io);
 
         try self.addNotify(cx, cz);
 
@@ -1404,7 +1391,7 @@ pub const ChunkSection = struct {
     palatte_t: enum { direct, map } = .map,
 
     pub fn init() Self {
-        return .{ .mapping = .{}, .data = .{}, .bits_per_entry = 0 };
+        return .{ .mapping = .empty, .data = .empty, .bits_per_entry = 0 };
     }
 
     pub fn getBlockIndex(self: *Self, rx: u32, ry: u32, rz: u32) BlockIndex {
@@ -1463,7 +1450,7 @@ pub const ChunkSection = struct {
                 };
 
                 const new_bpl = @divTrunc(64, new_bpe);
-                var new_data = std.ArrayList(u64){};
+                var new_data = std.ArrayList(u64).empty;
                 try new_data.resize(cm.alloc, @divTrunc(BLOCKS_PER_SECTION, new_bpl) + 1);
                 @memset(new_data.items, 0);
                 //std.mem.set(u64, new_data.items, 0);
@@ -1632,14 +1619,14 @@ pub const TagRegistry = struct {
     }
 
     pub fn addTag(self: *Self, tag_ident: []const u8, tag_name: []const u8, id_list: []const u32) !void {
-        const r = try self.tags.getOrPut(try self.strings.store(tag_ident));
+        const r = try self.tags.getOrPut(self.strings.store(tag_ident));
         if (!r.found_existing) {
             r.value_ptr.* = std.StringHashMap(std.ArrayList(u32)).init(self.alloc);
         }
 
-        const r2 = try r.value_ptr.getOrPut(try self.strings.store(tag_name));
+        const r2 = try r.value_ptr.getOrPut(self.strings.store(tag_name));
         if (!r2.found_existing) {
-            r2.value_ptr.* = std.ArrayList(u32){};
+            r2.value_ptr.* = std.ArrayList(u32).empty;
         } else {
             unreachable;
         }

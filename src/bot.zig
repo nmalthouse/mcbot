@@ -304,7 +304,7 @@ pub const Inventory = struct {
     //pub fn findItemMatching(self: *Self)void{ }
 
     pub fn init(alloc: std.mem.Allocator) Inventory {
-        return .{ .slots = .{}, .alloc = alloc };
+        return .{ .slots = .empty, .alloc = alloc };
     }
 
     pub fn deinit(self: *@This()) void {
@@ -328,7 +328,7 @@ pub const BotScriptThreadData = struct {
     //TODO put a mutex for status
     error_: ?ErrorMsg = null, //not allocated
     status: ThreadStatus = .waiting_for_ready,
-    status_mutex: std.Thread.Mutex,
+    status_mutex: std.Io.Mutex,
 
     ///These actions are evaluated in reverse
     actions: std.array_list.Managed(astar.AStarContext.PlayerActionItem),
@@ -338,27 +338,29 @@ pub const BotScriptThreadData = struct {
     break_timer_max: f64 = 0,
     craft_item_counter: ?usize = null, //used to throttle inventory interaction
     //
-    exit_mutex: std.Thread.Mutex, // If the script thread can lock this it should exit.
-    reload_mutex: std.Thread.Mutex, // If the script thread should lock this it should exit and set status to terminated_w
+    exit_mutex: std.Io.Mutex, // If the script thread can lock this it should exit.
+    reload_mutex: std.Io.Mutex, // If the script thread should lock this it should exit and set status to terminated_w
+    io: std.Io,
 
-    pub fn init(alloc: std.mem.Allocator) Self {
+    pub fn init(alloc: std.mem.Allocator, io: std.Io) Self {
         return .{
-            .exit_mutex = .{},
-            .status_mutex = .{},
-            .reload_mutex = .{},
+            .exit_mutex = .init,
+            .status_mutex = .init,
+            .reload_mutex = .init,
             .actions = std.array_list.Managed(astar.AStarContext.PlayerActionItem).init(alloc),
+            .io = io,
         };
     }
 
     pub fn getStatus(self: *Self) ThreadStatus {
-        self.status_mutex.lock();
-        defer self.status_mutex.unlock();
+        self.status_mutex.lockUncancelable(self.io);
+        defer self.status_mutex.unlock(self.io);
         return self.status;
     }
     pub fn setStatus(self: *Self, new_status: ThreadStatus) void {
-        self.status_mutex.lock();
+        self.status_mutex.lockUncancelable(self.io);
         self.status = new_status;
-        self.status_mutex.unlock();
+        self.status_mutex.unlock(self.io);
     }
 
     //Assumes mutex is owned, strings in err are never freed so allocate as such
@@ -454,8 +456,8 @@ pub const Bot = struct {
 
     fd: i32 = 0,
 
-    modify_mutex: std.Thread.Mutex = .{},
-    fd_mutex: std.Thread.Mutex = .{},
+    modify_mutex: std.Io.Mutex = .init,
+    fd_mutex: std.Io.Mutex = .init,
     //This is only used for draw thread
     action_list: std.array_list.Managed(astar.AStarContext.PlayerActionItem),
     action_index: ?usize = null,
@@ -472,18 +474,20 @@ pub const Bot = struct {
     alloc: std.mem.Allocator,
 
     th_d: BotScriptThreadData,
+    io: std.Io,
 
-    pub fn init(alloc: std.mem.Allocator, name_: []const u8, script_name: ?[]const u8) !Bot {
+    pub fn init(alloc: std.mem.Allocator, name_: []const u8, script_name: ?[]const u8, io: std.Io) !Bot {
         var inv = Inventory.init(alloc);
         try inv.setSize(46);
         return Bot{
+            .io = io,
             .alloc = alloc,
             .inventory = inv,
             .effects = std.AutoHashMap(Proto.EffectEnum, Effect).init(alloc),
             .script_filename = if (script_name) |sn| try alloc.dupe(u8, sn) else null,
             .name = try alloc.dupe(u8, name_),
             .e_id = 0,
-            .th_d = BotScriptThreadData.init(alloc),
+            .th_d = BotScriptThreadData.init(alloc, io),
             .action_list = std.array_list.Managed(astar.AStarContext.PlayerActionItem).init(alloc),
             .interacted_inventory = Inventory.init(alloc),
         };

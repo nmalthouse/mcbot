@@ -343,7 +343,7 @@ pub const DataReg = struct {
                 .map = std.AutoHashMap(ItemId, u16).init(alloc),
                 .alloc = alloc,
                 .string_tracker = std.StringHashMap(usize).init(alloc),
-                .categories = .{},
+                .categories = .empty,
             };
         }
 
@@ -359,6 +359,7 @@ pub const DataReg = struct {
 
     statelist: std.ArrayList(Block.State),
 
+    io: std.Io,
     alloc: std.mem.Allocator,
     item_categories: ItemCategories,
     version_id: i32,
@@ -377,36 +378,36 @@ pub const DataReg = struct {
     ent_j: std.json.Parsed(EntitiesJson),
     rec_j: std.json.Parsed(RecipeJson),
 
-    pub fn init(alloc: std.mem.Allocator, comptime version: []const u8, strings: *StringStorage) !Self {
-        const data_paths = try com.readJson(std.fs.cwd(), "minecraft-data/data/dataPaths.json", alloc, struct {
+    pub fn init(alloc: std.mem.Allocator, io: std.Io, comptime version: []const u8, strings: *StringStorage) !Self {
+        const data_paths = try com.readJson(io, std.Io.Dir.cwd(), "minecraft-data/data/dataPaths.json", alloc, struct {
             pc: std.json.ArrayHashMap(std.json.ArrayHashMap([]const u8)),
         });
         defer data_paths.deinit();
         const version_map = data_paths.value.pc.map.get(version) orelse return error.invalidVersion;
 
-        var version_info = try com.readJson(try ProtoGen.getDir(&version_map, "version"), "version.json", alloc, VersionJson);
+        var version_info = try com.readJson(io, try ProtoGen.getDir(io, &version_map, "version"), "version.json", alloc, VersionJson);
         defer version_info.deinit();
 
-        const jitems = try com.readJson(try ProtoGen.getDir(&version_map, "items"), "items.json", alloc, ItemsJson);
+        const jitems = try com.readJson(io, try ProtoGen.getDir(io, &version_map, "items"), "items.json", alloc, ItemsJson);
         defer jitems.deinit();
         var item_map = std.StringHashMap(u16).init(alloc);
         var items = try alloc.alloc(Item, jitems.value.len);
         for (jitems.value, 0..) |item, i| {
             items[i] = item;
-            items[i].name = try strings.store(item.name);
+            items[i].name = strings.store(item.name);
         }
         std.sort.heap(Item, items, {}, Item.asc);
         for (items, 0..) |item, i| {
             try item_map.put(item.name, @intCast(i));
         }
 
-        const block = try com.readJson(try ProtoGen.getDir(&version_map, "blocks"), "blocks.json", alloc, []JsonBlock);
+        const block = try com.readJson(io, try ProtoGen.getDir(io, &version_map, "blocks"), "blocks.json", alloc, []JsonBlock);
 
-        const ent = try com.readJson(try ProtoGen.getDir(&version_map, "entities"), "entities.json", alloc, EntitiesJson);
-        const mat = try com.readJson(try ProtoGen.getDir(&version_map, "materials"), "materials.json", alloc, MaterialsJson);
+        const ent = try com.readJson(io, try ProtoGen.getDir(io, &version_map, "entities"), "entities.json", alloc, EntitiesJson);
+        const mat = try com.readJson(io, try ProtoGen.getDir(io, &version_map, "materials"), "materials.json", alloc, MaterialsJson);
         defer mat.deinit();
 
-        const rec = try com.readJson(try ProtoGen.getDir(&version_map, "recipes"), "recipes.json", alloc, RecipeJson);
+        const rec = try com.readJson(io, try ProtoGen.getDir(io, &version_map, "recipes"), "recipes.json", alloc, RecipeJson);
         var rec_map = RecipeMap.init(alloc);
         {
             var it = rec.value.map.iterator();
@@ -418,10 +419,10 @@ pub const DataReg = struct {
 
         const blocks = try alloc.alloc(Block, block.value.len);
 
-        var empty = std.ArrayList(BlockId){};
+        var empty = std.ArrayList(BlockId).empty;
         const h = std.hash.Wyhash.hash;
         var statetable = std.HashMap(Block.State, usize, Block.State.Context, std.hash_map.default_max_load_percentage).init(alloc);
-        var statelist = std.ArrayList(Block.State){};
+        var statelist = std.ArrayList(Block.State).empty;
         defer statetable.deinit();
         for (block.value, 0..) |b, i| {
             if (b.boundingBox == .empty)
@@ -442,14 +443,14 @@ pub const DataReg = struct {
                     state_list[si] = ost;
                 } else {
                     const duped_state = Block.State{
-                        .name = try strings.store(trystate.name),
+                        .name = strings.store(trystate.name),
                         .type = switch (trystate.type) {
                             .int => trystate.type,
                             .boolean => trystate.type,
                             .enum_ => |e| blk: {
                                 var list = try alloc.alloc([]const u8, e.len);
                                 for (e, 0..) |it, ssi|
-                                    list[ssi] = try strings.store(it);
+                                    list[ssi] = strings.store(it);
                                 break :blk .{ .enum_ = list };
                             },
                         },
@@ -462,8 +463,8 @@ pub const DataReg = struct {
             }
 
             blocks[i] = .{
-                .name = try strings.store(b.name),
-                .material = try strings.store(b.material),
+                .name = strings.store(b.name),
+                .material = strings.store(b.material),
                 .id = b.id,
                 .hardness = b.hardness,
                 .resistance = b.resistance,
@@ -486,7 +487,7 @@ pub const DataReg = struct {
             try block_map.put(bl.name, @intCast(i));
         }
 
-        const foodj = try com.readJson(try ProtoGen.getDir(&version_map, "foods"), "foods.json", alloc, FoodJson);
+        const foodj = try com.readJson(io, try ProtoGen.getDir(io, &version_map, "foods"), "foods.json", alloc, FoodJson);
         defer foodj.deinit();
         const foods = try alloc.alloc(Food, foodj.value.len);
         for (foodj.value, 0..) |f, i| {
@@ -494,6 +495,7 @@ pub const DataReg = struct {
         }
 
         const ret = Self{
+            .io = io,
             .rec_map = rec_map,
             .recipes = rec.value,
             .version_id = version_info.value.version,
@@ -515,8 +517,8 @@ pub const DataReg = struct {
         return ret;
     }
 
-    pub fn addUserItemCategories(self: *Self, dir: std.fs.Dir, path: []const u8) !void {
-        var json = try com.readJson(dir, path, self.alloc, ItemCatJson);
+    pub fn addUserItemCategories(self: *Self, dir: std.Io.Dir, path: []const u8) !void {
+        var json = try com.readJson(self.io, dir, path, self.alloc, ItemCatJson);
         defer json.deinit();
         const cat = &self.item_categories;
         {

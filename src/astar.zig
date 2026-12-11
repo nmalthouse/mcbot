@@ -227,7 +227,7 @@ pub const AStarContext = struct {
 
     pub fn init(alloc: std.mem.Allocator, world: *McWorld, dim_id: i32) Self {
         return Self{
-            .openq = QType.init(alloc, {}),
+            .openq = .empty,
             .dim_id = dim_id,
             .closed = ClosedType.init(alloc),
             //.open = std.ArrayList(*Node).init(alloc),
@@ -246,16 +246,16 @@ pub const AStarContext = struct {
             self.closed.allocator.destroy(cl);
         //try self.open.resize(0);
         self.closed.clearRetainingCapacity();
-        self.openq.deinit();
+        self.openq.deinit(self.alloc);
         self.dim_id = dim_id;
-        self.openq = QType.init(self.closed.allocator, {});
+        self.openq = .empty;
     }
 
     pub fn deinit(self: *Self) void {
         self.reset(0) catch unreachable;
         //self.open.deinit();
         self.closed.deinit();
-        self.openq.deinit();
+        self.openq.deinit(self.alloc);
     }
 
     //Write a new flood fill with better predicat system
@@ -507,7 +507,7 @@ pub const AStarContext = struct {
             while (it.next()) |op| {
                 if (op.x == new_node.x and op.y == new_node.y and op.z == new_node.z) {
                     if (new_node.G < op.G) { //Destroy old node
-                        self.closed.allocator.destroy(self.openq.removeIndex(it.count - 1));
+                        self.closed.allocator.destroy(self.openq.popIndex(it.count - 1));
                     } else { //Discard new node, already exists with lower G
                         return;
                     }
@@ -520,13 +520,13 @@ pub const AStarContext = struct {
     }
 
     pub fn addOpen(self: *Self, node: Node) !void {
-        const new_node = try self.openq.allocator.create(Node);
+        const new_node = try self.alloc.create(Node);
         new_node.* = node;
-        try self.openq.add(new_node);
+        try self.openq.push(self.alloc, new_node);
     }
 
     pub fn popLowestFOpen(self: *Self) ?*Node {
-        const lowest = self.openq.removeOrNull();
+        const lowest = self.openq.pop();
         if (lowest) |l|
             self.closed.put(.{ .x = l.x, .y = l.y, .z = l.z }, l) catch unreachable;
         //self.closed.append(l) catch unreachable;
@@ -537,7 +537,7 @@ pub const AStarContext = struct {
         const block_above = self.world.chunkdata(self.dim_id).getBlock(V3i.new(node.x, node.y + 2, node.z)) orelse 0;
         const direct_adj = [_]u32{ 1, 3, 5, 7 };
         const diag_adj = [_]u32{ 0, 2, 4, 6 };
-        var acat: [8]ColumnHelper.Category = .{ColumnHelper.Category{ .cat = .blocked }} ** 8;
+        var acat: [8]ColumnHelper.Category = @splat(.{ .cat = .blocked });
         for (direct_adj) |di| {
             const avec = ADJ[di];
             acat[di] = self.catagorizeAdjColumn(node.x + avec.x, node.y - 1, node.z + avec.y, false, 2, di);
@@ -731,7 +731,7 @@ test "basic" {
         .jump,
     };
     //const MAX_FALL_DISTANCE = 3;
-    var actual = [_]Nt{.blocked} ** 8;
+    var actual: [8]Nt = @splat(.blocked);
     const block_above_head = false;
 
     for (ADJ, 0..) |a, ai| {

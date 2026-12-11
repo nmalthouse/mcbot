@@ -7,6 +7,15 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    const Translator = @import("translate_c").Translator;
+    const translate_c = b.dependency("translate_c", .{});
+
+    const t: Translator = .init(translate_c, .{
+        .c_source_file = b.path("src/mc_lua.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     const proto_gen = b.addExecutable(.{
         .name = "proto_gen",
         .root_module = b.createModule(.{
@@ -40,15 +49,14 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(exe);
     exe.step.dependOn(&wf.step);
 
+    exe.root_module.addImport("lua", t.mod);
     const ratdep = b.dependency("ratgraph", .{ .target = target, .optimize = optimize });
     const ratmod = ratdep.module("ratgraph");
     exe.root_module.addImport("graph", ratmod);
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| {
-        run_cmd.addArgs(args);
-    }
+    run_cmd.addPassthruArgs();
 
     const run_step = b.step("run", "Run the app");
     run_step.dependOn(&run_cmd.step);

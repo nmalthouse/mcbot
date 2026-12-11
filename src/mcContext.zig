@@ -23,7 +23,7 @@ pub fn RingBuf(comptime n: usize, comptime T: type) type {
 
         pub fn init(val: T) @This() {
             return .{
-                .buf = .{val} ** n,
+                .buf = @splat(val),
             };
         }
     };
@@ -48,26 +48,28 @@ pub const Poi = struct {
     crafting_tables: std.ArrayList(vector.V3i),
     alloc: std.mem.Allocator,
     dim: i32,
-    mutex: std.Thread.Mutex = .{},
+    mutex: std.Io.Mutex = .init,
+    io: std.Io,
 
-    pub fn init(alloc: std.mem.Allocator, dim: i32) @This() {
+    pub fn init(alloc: std.mem.Allocator, io: std.Io, dim: i32) @This() {
         return .{
             .dim = dim,
             .alloc = alloc,
-            .crafting_tables = .{},
+            .crafting_tables = .empty,
+            .io = io,
         };
     }
 
     pub fn putNew(self: *Self, pos: vector.V3i) !void {
-        self.mutex.lock();
+        self.mutex.lockUncancelable(self.io);
         try self.crafting_tables.append(self.alloc, pos);
-        self.mutex.unlock();
+        self.mutex.unlock(self.io);
     }
 
     pub fn findNearest(self: *Self, world: *McWorld, pos: vector.V3i) ?vector.V3i {
         const cid = world.reg.getBlockFromNameI("crafting_table").?.id;
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(world.io);
+        defer self.mutex.unlock(world.io);
         while (true) {
             var min_index: ?usize = null;
             var min: f64 = std.math.floatMax(f64);
@@ -102,8 +104,8 @@ pub const Poi = struct {
         return null;
     }
 
-    pub fn deinit(self: *Self) void {
-        self.mutex.lock();
+    pub fn deinit(self: *Self, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
         self.crafting_tables.deinit(self.alloc);
     }
 };
@@ -129,22 +131,22 @@ pub const McWorld = struct {
         info: McWorld.DimInfo,
         alloc: std.mem.Allocator,
         sign_waypoints: std.StringHashMap(std.ArrayList(Waypoint)),
-        sign_waypoints_mutex: std.Thread.Mutex = .{},
+        sign_waypoints_mutex: std.Io.Mutex = .init,
         /// Poi has its own mutex
         poi: Poi,
 
-        pub fn init(dim_info: DimInfo, alloc: std.mem.Allocator) Dimension {
+        pub fn init(dim_info: DimInfo, alloc: std.mem.Allocator, io: std.Io) Dimension {
             return .{
-                .chunk_data = mc.ChunkMap.init(alloc, dim_info.section_count, dim_info.min_y),
+                .chunk_data = mc.ChunkMap.init(alloc, io, dim_info.section_count, dim_info.min_y),
                 .sign_waypoints = std.StringHashMap(std.ArrayList(Waypoint)).init(alloc),
-                .poi = Poi.init(alloc, dim_info.id),
+                .poi = Poi.init(alloc, io, dim_info.id),
                 .info = dim_info,
                 .alloc = alloc,
             };
         }
 
         pub fn deinit(self: *Dimension) void {
-            self.poi.deinit();
+            self.poi.deinit(self.chunk_data.io);
             self.chunk_data.deinit();
             var kit = self.sign_waypoints.iterator();
             while (kit.next()) |key| {
@@ -155,7 +157,7 @@ pub const McWorld = struct {
         }
     };
     //Only used for time, organize the mutex please
-    modify_mutex: std.Thread.Mutex = .{},
+    modify_mutex: std.Io.Mutex = .init,
 
     str_store: StringStorage,
 
@@ -166,17 +168,17 @@ pub const McWorld = struct {
     alloc: std.mem.Allocator,
 
     entities: std.AutoHashMap(i32, Entity),
-    entities_mutex: std.Thread.Mutex = .{},
+    entities_mutex: std.Io.Mutex = .init,
 
     ///Minecraft day time
     time: i64 = 0,
 
     /// Used to notify a bot should reload its script
-    bot_reload_mutex: std.Thread.Mutex = .{},
+    bot_reload_mutex: std.Io.Mutex = .init,
     reload_bot_id: ?i32 = null,
 
     /// Bot's have their own mutex, modifying the bots hash_map after init may cause issues
-    bot_threads: [config.MAX_BOTS]?BotThread = [_]?BotThread{null} ** config.MAX_BOTS,
+    bot_threads: [config.MAX_BOTS]?BotThread = @splat(null),
     bots: std.AutoHashMap(i32, u32), //Maps fd's to bot index_ids
     reg: Reg.DataReg,
 
@@ -190,22 +192,25 @@ pub const McWorld = struct {
 
     webserv: http.Context,
 
-    pub fn init(alloc: std.mem.Allocator) !*Self {
+    io: std.Io,
+
+    pub fn init(alloc: std.mem.Allocator, io: std.Io) !*Self {
         const self = try alloc.create(@This());
         self.str_store = try .init(alloc);
         self.* = .{
+            .io = io,
             .str_store = self.str_store,
             .alloc = alloc,
             .dimension_map = std.StringHashMap(DimInfo).init(alloc),
             .dimensions = std.AutoHashMap(i32, Dimension).init(alloc),
-            .reg = try .init(alloc, Proto.minecraftVersion, &self.str_store),
+            .reg = try .init(alloc, io, Proto.minecraftVersion, &self.str_store),
             .packet_cache = .{},
             .entities = std.AutoHashMap(i32, Entity).init(alloc),
             .bots = std.AutoHashMap(i32, u32).init(alloc),
             .tag_table = mc.TagRegistry.init(alloc, &self.str_store),
-            .webserv = .init(alloc),
+            .webserv = .init(alloc, io),
         };
-        try self.reg.addUserItemCategories(std.fs.cwd(), "item_sort.json");
+        try self.reg.addUserItemCategories(std.Io.Dir.cwd(), "item_sort.json");
         return self;
     }
 
@@ -213,7 +218,7 @@ pub const McWorld = struct {
         for (0..self.bot_threads.len) |i| {
             const th = &(self.bot_threads[i] orelse continue);
             if (th.bot.th_d.getStatus() == .running) {
-                th.bot.th_d.exit_mutex.unlock();
+                th.bot.th_d.exit_mutex.unlock(self.io);
                 th.handle.join();
             }
             th.bot.deinit();
@@ -239,8 +244,8 @@ pub const McWorld = struct {
         var bb = bot;
         bb.index_id = index_id;
         try self.bots.put(bb.fd, index_id);
-        bb.th_d.exit_mutex.lock();
-        bb.th_d.reload_mutex.lock();
+        bb.th_d.exit_mutex.lockUncancelable(self.io);
+        bb.th_d.reload_mutex.lockUncancelable(self.io);
         self.bot_threads[index_id] = .{ .handle = undefined, .bot = bb };
     }
 
@@ -269,8 +274,8 @@ pub const McWorld = struct {
 
     pub fn putSignWaypoint(self: *Self, dim: i32, sign_name: []const u8, waypoint: Waypoint) !void {
         const d = self.dimensions.getPtr(dim).?;
-        d.sign_waypoints_mutex.lock();
-        defer d.sign_waypoints_mutex.unlock();
+        d.sign_waypoints_mutex.lockUncancelable(self.io);
+        defer d.sign_waypoints_mutex.unlock(self.io);
         const name = try self.alloc.dupe(u8, sign_name);
         log.info("Putting waypoint \"{s}\"", .{name});
         errdefer self.alloc.free(name);
@@ -281,7 +286,7 @@ pub const McWorld = struct {
             try gpr.value_ptr.append(self.alloc, waypoint);
             log.warn("Adding second waypoint: {s}", .{name});
         } else {
-            var new_list = std.ArrayList(Waypoint){};
+            var new_list = std.ArrayList(Waypoint).empty;
             try new_list.append(self.alloc, waypoint);
             gpr.value_ptr.* = new_list;
         }
@@ -289,8 +294,8 @@ pub const McWorld = struct {
 
     pub fn getNearestSignWaypoint(self: *Self, dim: i32, sign_name: []const u8, pos: vector.V3i) ?Waypoint {
         const d = self.dimensions.getPtr(dim).?;
-        d.sign_waypoints_mutex.lock();
-        defer d.sign_waypoints_mutex.unlock();
+        d.sign_waypoints_mutex.lockUncancelable(self.io);
+        defer d.sign_waypoints_mutex.unlock(self.io);
         var min_index: ?usize = null;
         var min_dist = std.math.floatMax(f64);
         const p = pos.toF();
@@ -318,21 +323,21 @@ pub const McWorld = struct {
     }
 
     pub fn getEntity(self: *Self, ent_id: i32) ?Entity {
-        self.entities_mutex.lock();
-        defer self.entities_mutex.unlock();
+        self.entities_mutex.lockUncancelable(self.io);
+        defer self.entities_mutex.unlock(self.io);
         return self.entities.get(ent_id);
     }
 
     pub fn putEntity(self: *Self, bot: *Bot, data: anytype, uuid: u128, etype: Proto.EntityEnum) !void {
-        self.entities_mutex.lock();
-        defer self.entities_mutex.unlock();
+        self.entities_mutex.lockUncancelable(self.io);
+        defer self.entities_mutex.unlock(self.io);
 
         const g = try self.entities.getOrPut(data.entityId);
         if (g.found_existing) {
             g.value_ptr.owners.set(bot.index_id);
         } else {
             g.key_ptr.* = data.entityId;
-            var set = Entity.OwnersT.initEmpty();
+            var set = Entity.OwnersT.empty;
             set.set(bot.index_id);
             g.value_ptr.* = .{
                 .owners = set,
@@ -352,22 +357,22 @@ pub const McWorld = struct {
     ///
     /// The first bot in the set that has this entity alive is considered the owner, this is needed as some packets do a relative update of entity state so packets from multiple bots would cause issues.
     pub fn modifyEntityLocal(self: *Self, bot_index: u32, ent_id: i32) ?*Entity {
-        self.entities_mutex.lock();
+        self.entities_mutex.lockUncancelable(self.io);
         if (self.entities.getPtr(ent_id)) |e| {
             if (e.owners.findFirstSet()) |first| {
                 if (first == bot_index)
                     return e;
             }
         }
-        self.entities_mutex.unlock();
+        self.entities_mutex.unlock(self.io);
         return null;
     }
 
     pub fn removeAllEntitiesOwned(self: *Self, bot_index: u32) !void {
-        self.entities_mutex.lock();
-        defer self.entities_mutex.unlock();
+        self.entities_mutex.lockUncancelable(self.io);
+        defer self.entities_mutex.unlock(self.io);
 
-        var remove_list = std.ArrayList(i32){};
+        var remove_list = std.ArrayList(i32).empty;
         defer remove_list.deinit(self.alloc);
         var ent_it = self.entities.iterator();
         while (ent_it.next()) |ent| {
@@ -385,8 +390,8 @@ pub const McWorld = struct {
     }
 
     pub fn removeEntity(self: *Self, bot_index: u32, ent_id: i32) void {
-        self.entities_mutex.lock();
-        defer self.entities_mutex.unlock();
+        self.entities_mutex.lockUncancelable(self.io);
+        defer self.entities_mutex.unlock(self.io);
         if (self.entities.getPtr(ent_id)) |ent| {
             ent.owners.unset(bot_index);
             if (ent.owners.mask == 0) { //No bots are owning

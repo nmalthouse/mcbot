@@ -5,25 +5,25 @@ pub const Connection = struct {
     const Self = @This();
     write_buf: []u8,
     read_buf: []u8,
-    connection: std.net.Server.Connection,
+    connection: std.Io.net.Stream,
 
-    reader: std.net.Stream.Reader,
-    writer: std.net.Stream.Writer,
+    reader: std.Io.net.Stream.Reader,
+    writer: std.Io.net.Stream.Writer,
 
     http: ?std.http.Server,
     req: ?std.http.Server.Request,
     ws: ?std.http.Server.WebSocket,
     alloc: std.mem.Allocator,
 
-    pub fn create(alloc: std.mem.Allocator, con: std.net.Server.Connection) !*@This() {
+    pub fn create(alloc: std.mem.Allocator, io: std.Io, con: std.Io.net.Stream) !*@This() {
         const self = try alloc.create(@This());
         self.* = .{
             .alloc = alloc,
             .write_buf = try alloc.alloc(u8, 4096),
             .read_buf = try alloc.alloc(u8, 4096),
             .connection = con,
-            .reader = self.connection.stream.reader(self.read_buf),
-            .writer = self.connection.stream.writer(self.write_buf),
+            .reader = self.connection.reader(io, self.read_buf),
+            .writer = self.connection.writer(io, self.write_buf),
             .http = null,
             .req = null,
             .ws = null,
@@ -32,8 +32,8 @@ pub const Connection = struct {
         return self;
     }
 
-    pub fn deinit(self: *Self) void {
-        self.connection.stream.close();
+    pub fn deinit(self: *Self, io: std.Io) void {
+        self.connection.close(io);
         self.alloc.free(self.write_buf);
         self.alloc.free(self.read_buf);
         self.alloc.destroy(self);
@@ -42,20 +42,22 @@ pub const Connection = struct {
 
 pub const Context = struct {
     alloc: std.mem.Allocator,
-    mutex: std.Thread.Mutex,
+    io: std.Io,
+    mutex: std.Io.Mutex,
     con: ?*Connection,
 
-    pub fn init(alloc: std.mem.Allocator) @This() {
+    pub fn init(alloc: std.mem.Allocator, io: std.Io) @This() {
         return .{
+            .io = io,
             .con = null,
             .alloc = alloc,
-            .mutex = .{},
+            .mutex = .init,
         };
     }
 
     pub fn sendCom(self: *Context, to_write: anytype) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
         const con = self.con orelse return;
 
         var aw: std.Io.Writer.Allocating = .init(self.alloc);
@@ -70,7 +72,7 @@ pub const Context = struct {
         con.ws.?.writeMessage(aw.written(), .text) catch |err| {
             switch (err) {
                 error.WriteFailed => { //Client disconnected
-                    con.deinit();
+                    con.deinit(self.io);
                     self.con = null;
                 },
             }
@@ -79,15 +81,15 @@ pub const Context = struct {
 };
 
 pub fn serverThread(ctx: *Context) !void {
-    const addr: std.net.Address = try .parseIpAndPort("0.0.0.0:8080");
+    const addr: std.Io.net.IpAddress = try .parseLiteral("0.0.0.0:8080");
 
-    var serv = try addr.listen(.{ .reuse_address = true });
-    defer serv.deinit();
+    var serv = try addr.listen(ctx.io, .{ .reuse_address = true });
+    defer serv.deinit(ctx.io);
 
     while (true) {
-        var con = try Connection.create(ctx.alloc, try serv.accept());
+        var con = try Connection.create(ctx.alloc, ctx.io, try serv.accept(ctx.io));
 
-        con.http = std.http.Server.init(con.reader.interface(), &con.writer.interface);
+        con.http = std.http.Server.init(&con.reader.interface, &con.writer.interface);
         const http = &(con.http.?);
 
         con.req = try http.receiveHead();
@@ -110,10 +112,10 @@ pub fn serverThread(ctx: *Context) !void {
                 //try con.ws.?.writeMessage("Hello from websocket", .text);
 
                 {
-                    ctx.mutex.lock();
-                    defer ctx.mutex.unlock();
+                    ctx.mutex.lockUncancelable(ctx.io);
+                    defer ctx.mutex.unlock(ctx.io);
                     if (ctx.con) |cc| {
-                        cc.deinit();
+                        cc.deinit(ctx.io);
                     }
                     ctx.con = con;
                 }
@@ -121,7 +123,7 @@ pub fn serverThread(ctx: *Context) !void {
             }
         } else {
             try req.respond(@embedFile("index.html"), .{ .keep_alive = false });
-            con.deinit();
+            con.deinit(ctx.io);
         }
     }
 }

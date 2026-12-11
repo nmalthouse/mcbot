@@ -23,7 +23,7 @@ const AutoParse = mc.AutoParse;
 const mcTypes = @import("mcContext.zig");
 const McWorld = mcTypes.McWorld;
 const Entity = mcTypes.Entity;
-const Lua = graph.Lua;
+const Lua = @import("lua.zig");
 const parseSwitch = @import("parseSwitch.zig").parseSwitch;
 const drawThread = @import("draw.zig").drawThread;
 
@@ -53,15 +53,7 @@ pub fn myLogFn(
             else => {},
         }
     }
-    const scope_prefix = "(" ++ @tagName(scope) ++ "): ";
-
-    const prefix = "[" ++ comptime level.asText() ++ "] " ++ scope_prefix;
-
-    // Print the message to stderr, silently ignoring any errors
-    std.debug.lockStdErr();
-    defer std.debug.unlockStdErr();
-    const stderr = std.fs.File.stderr().deprecatedWriter();
-    nosuspend stderr.print(prefix ++ format ++ "\n", args) catch return;
+    std.log.defaultLog(level, scope, format, args);
 }
 
 pub const PacketParse = struct {
@@ -111,6 +103,7 @@ pub const LuaApi = struct {
     const ActionListT = std.array_list.Managed(astar.AStarContext.PlayerActionItem);
     const PlayerActionItem = astar.AStarContext.PlayerActionItem;
     thread_data: *bot.BotScriptThreadData,
+    io: std.Io,
     vm: *Lua,
     pathctx: astar.AStarContext,
     world: *McWorld,
@@ -124,18 +117,18 @@ pub const LuaApi = struct {
 
     pub fn registerAllStruct(self: *Lua, comptime api_struct: type) void {
         const info = @typeInfo(api_struct);
-        inline for (info.@"struct".decls) |decl| {
-            const t = @TypeOf(@field(api_struct, decl.name));
+        inline for (info.@"struct".decl_names) |decl| {
+            const t = @TypeOf(@field(api_struct, decl));
             const tinfo = @typeInfo(t);
-            const lua_name = decl.name;
+            const lua_name = decl;
             switch (tinfo) {
-                .@"fn" => self.reg(lua_name, @field(api_struct, decl.name)),
+                .@"fn" => self.reg(lua_name, @field(api_struct, decl)),
                 //else => |crass| @compileError("Cannot export to lua: " ++ @tagName(crass)),
-                //@typeName(@TypeOf(@field(api_struct, decl.name)))),
+                //@typeName(@TypeOf(@field(api_struct, decl)))),
                 .pointer => |p| {
                     _ = p;
                     //if (p.size == .Slice and p.child == u8) {
-                    //    self.setGlobal(lua_name, @field(api_struct, decl.name));
+                    //    self.setGlobal(lua_name, @field(api_struct, decl));
                     //}
                 },
                 else => {}, //don't export
@@ -159,11 +152,11 @@ pub const LuaApi = struct {
     pub fn checkExit(self: *Self) void {
         if (self.thread_data.exit_mutex.tryLock()) {
             self.thread_data.setStatus(.terminated);
-            self.thread_data.exit_mutex.unlock();
+            self.thread_data.exit_mutex.unlock(self.io);
             _ = Lua.c.luaL_error(self.vm.state, "TERMINATING LUA SCRIPT");
         }
         if (self.thread_data.reload_mutex.tryLock()) {
-            self.thread_data.reload_mutex.unlock();
+            self.thread_data.reload_mutex.unlock(self.io);
             self.thread_data.setStatus(.terminated_waiting_for_restart);
             _ = Lua.c.luaL_error(self.vm.state, "RELOADING LUA SCRIPT");
         }
@@ -172,6 +165,7 @@ pub const LuaApi = struct {
     pub fn init(alloc: std.mem.Allocator, world: *McWorld, bo: *Bot, vm: *Lua) Self {
         registerAllStruct(vm, Api);
         return .{
+            .io = world.io,
             .vm = vm,
             .thread_data = &bo.th_d,
             .pathctx = astar.AStarContext.init(alloc, world, 0),
@@ -201,9 +195,9 @@ pub const LuaApi = struct {
         if (self.thread_data.actions.items.len == 0)
             self.thread_data.action_index = null;
 
-        self.bo.modify_mutex.lock();
+        self.bo.modify_mutex.lockUncancelable(self.io);
         self.thread_data.nextAction(0, self.bo.getPos());
-        self.bo.modify_mutex.unlock();
+        self.bo.modify_mutex.unlock(self.io);
 
         //const error_status = self.thread_data.error_;
         var arena_allocs = std.heap.ArenaAllocator.init(self.alloc);
@@ -253,8 +247,8 @@ pub const LuaApi = struct {
         //TODO we don't know if requested actions are possible until much later. How do we notify user if the chest is full or has none of the requested items?
         const actions = self.beginHalt();
         defer _ = self.endHalt();
-        self.bo.modify_mutex.lock();
-        defer self.bo.modify_mutex.unlock();
+        self.bo.modify_mutex.lockUncancelable(self.io);
+        defer self.bo.modify_mutex.unlock(self.io);
         errc(actions.append(.{ .close_chest = {} })) orelse return 0;
         errc(actions.append(.{ .wait_ms = 10 })) orelse return 0;
         var m_i = to_move.len;
@@ -406,8 +400,8 @@ pub const LuaApi = struct {
             const p = self.vm.getArg(L, []const u8, 1);
             const actions = self.beginHalt();
             defer _ = self.endHalt();
-            self.bo.modify_mutex.lock();
-            defer self.bo.modify_mutex.unlock();
+            self.bo.modify_mutex.lockUncancelable(self.io);
+            defer self.bo.modify_mutex.unlock(self.io);
             var ar = std.array_list.Managed(u8).init(self.world.alloc);
             ar.appendSlice(p) catch unreachable;
             errc(actions.append(.{ .chat = .{ .str = ar, .is_command = true } })) orelse return 0;
@@ -426,8 +420,8 @@ pub const LuaApi = struct {
             const p = self.vm.getArg(L, []const u8, 1);
             const actions = self.beginHalt();
             defer _ = self.endHalt();
-            self.bo.modify_mutex.lock();
-            defer self.bo.modify_mutex.unlock();
+            self.bo.modify_mutex.lockUncancelable(self.io);
+            defer self.bo.modify_mutex.unlock(self.io);
             var ar = std.array_list.Managed(u8).init(self.world.alloc);
             ar.appendSlice(p) catch unreachable;
 
@@ -453,9 +447,9 @@ pub const LuaApi = struct {
             const p = self.vm.getArg(L, BuildLayer, 1);
             const actions = self.beginHalt();
             defer _ = self.endHalt();
-            self.bo.modify_mutex.lock();
+            self.bo.modify_mutex.lockUncancelable(self.io);
             const pos = self.bo.getPos();
-            defer self.bo.modify_mutex.unlock();
+            defer self.bo.modify_mutex.unlock(self.io);
             //for each item in bitmap
             //calculate world position
             //add relavant item to action items
@@ -565,8 +559,8 @@ pub const LuaApi = struct {
         };
         pub export fn getMcTime(L: Lua.Ls) c_int {
             const self = lss orelse return 0;
-            self.world.modify_mutex.lock();
-            defer self.world.modify_mutex.unlock();
+            self.world.modify_mutex.lockUncancelable(self.io);
+            defer self.world.modify_mutex.unlock(self.io);
 
             Lua.pushV(L, self.world.time);
             return 1;
@@ -589,9 +583,9 @@ pub const LuaApi = struct {
             const actions = self.beginHalt();
             defer _ = self.endHalt();
 
-            self.bo.modify_mutex.lock();
+            self.bo.modify_mutex.lockUncancelable(self.io);
             const pos = self.bo.getPos();
-            self.bo.modify_mutex.unlock();
+            self.bo.modify_mutex.unlock(self.io);
 
             errc(actions.append(.{ .movement = .{ .kind = .freemove, .pos = pos.add(p) } })) orelse return 0;
 
@@ -649,13 +643,13 @@ pub const LuaApi = struct {
                 while (remaining > max_time_ms) : (remaining -= max_time_ms) {
                     _ = self.beginHalt();
                     defer _ = self.endHalt();
-                    std.Thread.sleep(max_time_ms * std.time.ns_per_ms);
+                    self.io.sleep(.fromMilliseconds(max_time_ms), .real) catch return 0;
                 }
             }
             const stime = n_ms % max_time_ms;
             _ = self.beginHalt();
             defer _ = self.endHalt();
-            std.Thread.sleep(stime);
+            self.io.sleep(.fromMilliseconds(@intCast(stime)), .real) catch return 0;
             return 0;
         }
 
@@ -669,11 +663,11 @@ pub const LuaApi = struct {
             defer _ = self.endHalt();
 
             _ = B: {
-                self.bo.modify_mutex.lock();
+                self.bo.modify_mutex.lockUncancelable(self.io);
                 const pos = self.bo.getPos();
                 self.pathctx.reset(self.bo.dimension_id) catch |E| break :B E;
                 const did = self.bo.dimension_id;
-                self.bo.modify_mutex.unlock();
+                self.bo.modify_mutex.unlock(self.io);
                 const wp = self.world.getNearestSignWaypoint(did, str, pos.toI()) orelse {
                     log.warn("Can't find waypoint: {s}", .{str});
                     self.endHaltReturnErr(L, errWpNotFound);
@@ -699,10 +693,10 @@ pub const LuaApi = struct {
             self.vm.clearAlloc();
             Lua.c.lua_settop(L, 1);
             const match_list = self.vm.getArg(L, astar.ColumnMatchArg, 1);
-            self.bo.modify_mutex.lock();
+            self.bo.modify_mutex.lockUncancelable(self.io);
             const pos = self.bo.getPos();
             const did = self.bo.dimension_id;
-            self.bo.modify_mutex.unlock();
+            self.bo.modify_mutex.unlock(self.io);
             const found = self.pathctx.findNearestMatchingColumn(pos, did, actions, match_list, .{ .max_iterations = 10000 }) catch unreachable;
             if (found == null) {
                 std.debug.print("COULDNT FIND\n", .{});
@@ -763,14 +757,14 @@ pub const LuaApi = struct {
             Lua.c.lua_settop(L, 1);
             const max_dist = self.vm.getArg(L, f64, 1);
 
-            self.bo.modify_mutex.lock();
+            self.bo.modify_mutex.lockUncancelable(self.io);
             const pos = self.bo.getPos();
-            defer self.bo.modify_mutex.unlock();
+            defer self.bo.modify_mutex.unlock(self.io);
 
             var list = std.array_list.Managed(i32).init(self.vm.fba.allocator());
 
-            self.world.entities_mutex.lock();
-            defer self.world.entities_mutex.unlock();
+            self.world.entities_mutex.lockUncancelable(self.io);
+            defer self.world.entities_mutex.unlock(self.io);
             var e_it = self.world.entities.iterator();
             while (e_it.next()) |e| {
                 if (e.value_ptr.kind == .item) {
@@ -792,14 +786,14 @@ pub const LuaApi = struct {
             _ = self.beginHalt();
             defer _ = self.endHalt();
 
-            self.bo.modify_mutex.lock();
+            self.bo.modify_mutex.lockUncancelable(self.io);
             const pos = self.bo.getPos();
-            defer self.bo.modify_mutex.unlock();
+            defer self.bo.modify_mutex.unlock(self.io);
 
             var list = std.array_list.Managed(V3i).init(self.vm.fba.allocator());
 
-            self.world.entities_mutex.lock();
-            defer self.world.entities_mutex.unlock();
+            self.world.entities_mutex.lockUncancelable(self.io);
+            defer self.world.entities_mutex.unlock(self.io);
             var e_it = self.world.entities.iterator();
             while (e_it.next()) |e| {
                 if (e.value_ptr.kind == .item) {
@@ -824,10 +818,10 @@ pub const LuaApi = struct {
             defer _ = self.endHalt();
             Lua.c.lua_settop(L, 1);
             const str = self.vm.getArg(L, []const u8, 1);
-            self.bo.modify_mutex.lock();
+            self.bo.modify_mutex.lockUncancelable(self.io);
             const pos = self.bo.getPos();
             const did = self.bo.dimension_id;
-            self.bo.modify_mutex.unlock();
+            self.bo.modify_mutex.unlock(self.io);
 
             const wp = self.world.getNearestSignWaypoint(did, str, pos.toI()) orelse {
                 log.warn("Can't find waypoint: {s}", .{str});
@@ -899,9 +893,9 @@ pub const LuaApi = struct {
             const actions = self.beginHalt();
             defer _ = self.endHalt();
 
-            self.bo.modify_mutex.lock();
+            self.bo.modify_mutex.lockUncancelable(self.io);
             const pos = self.bo.getPos();
-            defer self.bo.modify_mutex.unlock();
+            defer self.bo.modify_mutex.unlock(self.io);
 
             if (self.world.dimPtr(self.bo.dimension_id).poi.findNearest(self.world, pos.toIFloor())) |nearest| {
                 const found = errc(self.pathctx.pathfind(self.bo.dimension_id, pos, nearest.toF(), actions, .{ .min_distance = 4 })) orelse return 0;
@@ -931,10 +925,10 @@ pub const LuaApi = struct {
             const opt_dist = self.vm.getArg(L, ?f32, 2);
             const actions = self.beginHalt();
             defer _ = self.endHalt();
-            self.bo.modify_mutex.lock();
+            self.bo.modify_mutex.lockUncancelable(self.io);
             const did = self.bo.dimension_id;
             const pos = self.bo.getPos();
-            self.bo.modify_mutex.unlock();
+            self.bo.modify_mutex.unlock(self.io);
             const found = errc(self.pathctx.pathfind(did, pos, p, actions, .{ .min_distance = opt_dist })) orelse return 0;
             if (found) {
                 Lua.pushV(L, true);
@@ -973,9 +967,9 @@ pub const LuaApi = struct {
             const coord = self.vm.getArg(L, V3i, 1);
             const tag = self.vm.getArg(L, []const u8, 2);
 
-            self.bo.modify_mutex.lock();
+            self.bo.modify_mutex.lockUncancelable(self.io);
             const did = self.bo.dimension_id;
-            self.bo.modify_mutex.unlock();
+            self.bo.modify_mutex.unlock(self.io);
             const has = blk: {
                 break :blk (self.world.tag_table.hasTag(self.world.reg.getBlockFromState(self.world.chunkdata(did).getBlock(coord) orelse break :blk false).id, "minecraft:block", tag));
             };
@@ -1006,10 +1000,10 @@ pub const LuaApi = struct {
             const block_name = self.vm.getArg(L, []const u8, 2);
             const max_dist = self.vm.getArg(L, f32, 3);
             const id = self.world.reg.getBlockFromName(block_name) orelse return 0;
-            self.bo.modify_mutex.lock();
+            self.bo.modify_mutex.lockUncancelable(self.io);
             const pos = self.bo.getPos();
             const did = self.bo.dimension_id;
-            self.bo.modify_mutex.unlock();
+            self.bo.modify_mutex.unlock(self.io);
             const wp = self.world.getNearestSignWaypoint(did, landmark, pos.toI()) orelse {
                 std.debug.print("cant find waypoint: {s}\n", .{landmark});
                 return 0;
@@ -1142,10 +1136,10 @@ pub const LuaApi = struct {
             Lua.c.lua_settop(L, 2);
             const name = self.vm.getArg(L, []const u8, 1);
             const to_move = self.vm.getArg(L, [][]const u8, 2);
-            self.bo.modify_mutex.lock();
+            self.bo.modify_mutex.lockUncancelable(self.io);
             const pos = self.bo.getPos();
             const did = self.bo.dimension_id;
-            self.bo.modify_mutex.unlock();
+            self.bo.modify_mutex.unlock(self.io);
             const wp = self.world.getNearestSignWaypoint(did, name, pos.toI()) orelse {
                 std.debug.print("interactChest can't find waypoint {s}\n", .{name});
                 return 0;
@@ -1173,8 +1167,8 @@ pub const LuaApi = struct {
             Lua.c.lua_settop(L, 0);
             _ = self.beginHalt();
             defer _ = self.endHalt();
-            self.bo.modify_mutex.lock();
-            defer self.bo.modify_mutex.unlock();
+            self.bo.modify_mutex.lockUncancelable(self.io);
+            defer self.bo.modify_mutex.unlock(self.io);
 
             Lua.pushV(L, self.bo.getPos());
             return 1;
@@ -1186,8 +1180,8 @@ pub const LuaApi = struct {
             Lua.c.lua_settop(L, 0);
             _ = self.beginHalt();
             defer _ = self.endHalt();
-            self.bo.modify_mutex.lock();
-            defer self.bo.modify_mutex.unlock();
+            self.bo.modify_mutex.lockUncancelable(self.io);
+            defer self.bo.modify_mutex.unlock(self.io);
 
             Lua.pushV(L, self.bo.food);
             return 1;
@@ -1195,12 +1189,16 @@ pub const LuaApi = struct {
 
         pub const DOC_timestamp: []const u8 = "Args: [], returns (int) a real world timestamp in seconds";
         pub export fn timestamp(L: Lua.Ls) c_int {
-            Lua.pushV(L, std.time.timestamp());
+            const self = lss orelse return 0;
+            const ts: std.Io.Timestamp = .now(self.io, .real);
+            Lua.pushV(L, ts.toSeconds());
             return 1;
         }
 
         pub export fn timestamp_ms(L: Lua.Ls) c_int {
-            Lua.pushV(L, std.time.milliTimestamp());
+            const self = lss orelse return 0;
+            const ts: std.Io.Timestamp = .now(self.io, .real);
+            Lua.pushV(L, ts.toMilliseconds());
             return 1;
         }
 
@@ -1253,8 +1251,8 @@ pub const LuaApi = struct {
                 },
                 else => {},
             }
-            self.bo.modify_mutex.lock();
-            defer self.bo.modify_mutex.unlock();
+            self.bo.modify_mutex.lockUncancelable(self.io);
+            defer self.bo.modify_mutex.unlock(self.io);
             var item_count: usize = 0;
             const inventory = if (interacted) &self.bo.interacted_inventory else &self.bo.inventory;
             const upper_index = if (interacted) inventory.slots.items.len - 36 else inventory.slots.items.len;
@@ -1302,8 +1300,8 @@ pub const LuaApi = struct {
             Lua.c.lua_settop(L, 0);
             _ = self.beginHalt();
             defer _ = self.endHalt();
-            self.bo.modify_mutex.lock();
-            defer self.bo.modify_mutex.unlock();
+            self.bo.modify_mutex.lockUncancelable(self.io);
+            defer self.bo.modify_mutex.unlock(self.io);
             var count: usize = 0;
             //Start at index 8 of inventory, skipping the armor slots and crafting bench
             for (self.bo.inventory.slots.items[8..]) |sl| {
@@ -1321,8 +1319,8 @@ pub const LuaApi = struct {
             const actions = self.beginHalt();
             defer _ = self.endHalt();
 
-            self.bo.modify_mutex.lock();
-            defer self.bo.modify_mutex.unlock();
+            self.bo.modify_mutex.lockUncancelable(self.io);
+            defer self.bo.modify_mutex.unlock(self.io);
             if (self.bo.inventory.findItemFromList(self.world.reg.foods, "id")) |food_slot| {
                 errc(actions.append(.{ .eat = {} })) orelse return 0;
                 errc(actions.append(.{ .hold_item = .{ .slot_index = @as(u16, @intCast(food_slot.index)) } })) orelse return 0;
@@ -1364,11 +1362,11 @@ pub fn luaBotScript(bo: *Bot, alloc: std.mem.Allocator, world: *McWorld, filenam
     while (true) {
         if (bo.th_d.exit_mutex.tryLock()) {
             bo.th_d.setStatus(.terminated);
-            bo.th_d.exit_mutex.unlock();
+            bo.th_d.exit_mutex.unlock(bo.io);
             return;
         }
         if (bo.th_d.reload_mutex.tryLock()) {
-            bo.th_d.reload_mutex.unlock();
+            bo.th_d.reload_mutex.unlock(bo.io);
             bo.th_d.setStatus(.terminated_waiting_for_restart);
         }
         luavm.callLuaFunction("loop") catch |err| {
@@ -1381,34 +1379,36 @@ pub fn luaBotScript(bo: *Bot, alloc: std.mem.Allocator, world: *McWorld, filenam
         bo.th_d.setStatus(.crashed);
 }
 
-pub fn updateLoop(exit_mutex: *std.Thread.Mutex, bo: *Bot, arena_alloc: std.mem.Allocator, world: *McWorld) !void {
+pub fn updateLoop(exit_mutex: *std.Io.Mutex, bo: *Bot, arena_alloc: std.mem.Allocator, world: *McWorld) !void {
+    const io = bo.io;
     const log = std.log.scoped(.update);
     var write_buf: [4096]u8 = undefined;
     var skip_ticks: i32 = 0;
     const dt: f64 = 1.0 / 20.0;
     while (true) {
-        var tick_timer = try std.time.Timer.start();
+        var tick_timer = std.Io.Timestamp.now(io, .real);
         if (exit_mutex.tryLock()) {
-            exit_mutex.unlock(); //Allow beginHalt to finish exiting
+            exit_mutex.unlock(bo.io); //Allow beginHalt to finish exiting
             return;
         }
         if (bo.th_d.reload_mutex.tryLock()) {
-            bo.th_d.reload_mutex.unlock();
+            bo.th_d.reload_mutex.unlock(bo.io);
             return;
         }
 
-        bo.modify_mutex.lock();
+        bo.modify_mutex.lockUncancelable(bo.io);
         bo.update(dt, 1);
-        bo.modify_mutex.unlock();
-        var serv_writer = (std.net.Stream{ .handle = bo.fd }).writer(&write_buf);
+        bo.modify_mutex.unlock(bo.io);
+        var serv_writer = (std.Io.net.Stream{ .socket = .{ .handle = bo.fd, .address = undefined } }).writer(io, &write_buf);
         var bp = mc.PacketCtx{
             .packet = try mc.Packet.init(arena_alloc, bo.compression_threshold),
             .server = &serv_writer.interface,
             .mutex = &bo.fd_mutex,
+            .io = io,
         };
         { // bot Mutex held within this block
-            bo.modify_mutex.lock();
-            defer bo.modify_mutex.unlock();
+            bo.modify_mutex.lockUncancelable(bo.io);
+            defer bo.modify_mutex.unlock(bo.io);
             if (!bo.handshake_complete)
                 continue;
 
@@ -1709,13 +1709,13 @@ pub fn updateLoop(exit_mutex: *std.Thread.Mutex, bo: *Bot, arena_alloc: std.mem.
             }
         }
 
-        const tick_took = tick_timer.read();
+        const tick_took = (tick_timer.untilNow(io, .real)).toNanoseconds();
         //Support carpetmod variable ticktime?
         const dtns: u64 = @intFromFloat(dt * std.time.ns_per_s);
         if (tick_took > dtns) {
-            log.warn("tick took {d:.2} ms", .{tick_took * std.time.ms_per_s / std.time.ns_per_s});
+            log.warn("tick took {d:.2} ms", .{@divTrunc(tick_took, std.time.ns_per_s)});
         } else {
-            std.Thread.sleep(dtns - tick_took);
+            io.sleep(.fromNanoseconds(dtns - tick_took), .real) catch {};
         }
         //std.time.sleep(@as(u64, @intFromFloat(std.time.ns_per_s * dt)));
     }
@@ -1727,10 +1727,11 @@ pub fn basicPathfindThread(
     start: V3f,
     goal: V3f,
     bot_handle: i32,
-    return_ctx_mutex: *std.Thread.Mutex,
+    return_ctx_mutex: *std.Io.Mutex,
     return_ctx: *astar.AStarContext,
 ) !void {
     std.debug.print("PATHFIND CALLED \n", .{});
+    const io = world.io;
     var pathctx = astar.AStarContext.init(alloc, world);
     errdefer pathctx.deinit();
 
@@ -1744,19 +1745,19 @@ pub fn basicPathfindThread(
         }
 
         const botp = world.bots.getPtr(bot_handle) orelse return error.invalidBotHandle;
-        botp.modify_mutex.lock();
+        botp.modify_mutex.lockUncancelable(io);
         botp.action_list.deinit();
         botp.action_list = player_actions.*;
         botp.action_index = player_actions.items.len;
         //botp.nextAction(0);
-        botp.modify_mutex.unlock();
+        botp.modify_mutex.unlock(io);
     }
     std.debug.print("FINISHED DUMPING\n", .{});
 
-    return_ctx_mutex.lock();
+    return_ctx_mutex.lockUncancelable(io);
     return_ctx.*.deinit();
     return_ctx.* = pathctx;
-    return_ctx_mutex.unlock();
+    return_ctx_mutex.unlock(io);
     std.debug.print("PATHFIND FINISHED\n", .{});
 }
 
@@ -1773,34 +1774,42 @@ pub const ConsoleCommands = enum {
 //Maybe just use libevent?
 //Or multibot is only supported on linux and windows defalts to a single tcpconnect.
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{ .stack_trace_frames = 16 }){};
-    defer _ = gpa.detectLeaks();
-    errdefer _ = gpa.detectLeaks();
-    const alloc = gpa.allocator();
-    var arg_it = try std.process.argsWithAllocator(alloc);
+pub fn main(init: std.process.Init) !void {
+    _ = graph.raster.Agg2DCtx;
+    const alloc = init.gpa;
+    const io = init.io;
+
+    var arg_it = try std.process.Args.Iterator.initAllocator(init.minimal.args, alloc);
     defer arg_it.deinit();
 
     const log = std.log.scoped(.main);
 
     const Arg = graph.ArgGen.Arg;
-    const args = try graph.ArgGen.parseArgs(&.{
+    const arg_ctx = graph.ArgGen.ArgCtx{ .args = &.{
         Arg("draw", .flag, "Draw debug graphics"),
         Arg("doc", .flag, "print generated documentation and exit"),
         Arg("ip", .string, "Override ip"),
         Arg("port", .number, "Override port"),
-    }, &arg_it);
+    }, .usage_string = "fuckoff" };
+
+    var stdout_file = std.Io.File.stdout();
+    var stdout_buf: [64]u8 = undefined;
+    var stdout_wr = stdout_file.writer(io, &stdout_buf);
+    const stdout = &stdout_wr.interface;
+    _ = arg_it.next();
+
+    const args = try arg_ctx.parseArgs(&arg_it, stdout, .{ .exit_on_unmatched = true });
 
     if (args.doc != null) {
         const info = @typeInfo(LuaApi.Api);
         //const seperator = "";
-        inline for (info.@"struct".decls) |d| {
-            const fi = @field(LuaApi.Api, d.name);
+        inline for (info.@"struct".decl_names) |d| {
+            const fi = @field(LuaApi.Api, d);
             switch (@typeInfo(@TypeOf(fi))) {
                 .@"struct" => {
                     if (@TypeOf(fi) == LuaApi.Doc) {
-                        const dd = @field(LuaApi.Api, d.name);
-                        std.debug.print("{s}:\n", .{d.name});
+                        const dd = @field(LuaApi.Api, d);
+                        std.debug.print("{s}:\n", .{d});
                         std.debug.print("Description: {s}:\n", .{dd.desc});
                         std.debug.print("Arguments:\n", .{});
                         for (dd.args) |er| {
@@ -1833,22 +1842,23 @@ pub fn main() !void {
     const ip = args.ip orelse config_vm.getGlobal(config_vm.state, "ip", []const u8);
     log.info("From bot_config.lua: ip {s}, port: {d}", .{ ip, port });
 
-    const epoll_fd = try std.posix.epoll_create1(0);
-    defer std.posix.close(epoll_fd);
+    const epoll_fd: i32 = @intCast(std.os.linux.epoll_create());
+    defer _ = std.os.linux.close(epoll_fd);
 
-    var world = try McWorld.init(alloc);
+    var world = try McWorld.init(alloc, io);
     defer world.deinit();
 
     var event_structs: [config.MAX_BOTS]std.os.linux.epoll_event = undefined;
-    const stdin_fd = std.fs.File.stdin().handle;
+    const stdin_fd = std.Io.File.stdin().handle;
     var stdin_event: std.os.linux.epoll_event = .{ .events = std.os.linux.EPOLL.IN, .data = .{ .fd = stdin_fd } };
-    try std.posix.epoll_ctl(epoll_fd, std.os.linux.EPOLL.CTL_ADD, stdin_fd, &stdin_event);
+    //TODO check rc
+    _ = std.os.linux.epoll_ctl(epoll_fd, std.os.linux.EPOLL.CTL_ADD, stdin_fd, &stdin_event);
 
     var bot_fd: i32 = 0;
     for (bot_names, 0..) |bn, i| {
         const mb = try botJoin(alloc, bn.name, bn.script_name, ip, port, world.reg.version_id, world);
         event_structs[i] = .{ .events = std.os.linux.EPOLL.IN, .data = .{ .fd = mb.fd } };
-        try std.posix.epoll_ctl(epoll_fd, std.os.linux.EPOLL.CTL_ADD, mb.fd, &event_structs[i]);
+        _ = std.os.linux.epoll_ctl(epoll_fd, std.os.linux.EPOLL.CTL_ADD, mb.fd, &event_structs[i]);
         try world.addBot(mb, @intCast(i));
         //For draw thread
         if (bot_fd == 0)
@@ -1858,7 +1868,7 @@ pub fn main() !void {
     var events: [256]std.os.linux.epoll_event = undefined;
 
     var run = true;
-    var tb = PacketParse{ .buf = .{}, .alloc = alloc };
+    var tb = PacketParse{ .buf = .empty, .alloc = alloc };
     defer tb.buf.deinit(alloc);
 
     if (args.draw != null) {
@@ -1868,7 +1878,7 @@ pub fn main() !void {
 
     _ = try std.Thread.spawn(.{}, http.serverThread, .{&world.webserv});
 
-    var bps_timer = try std.time.Timer.start();
+    var bps_timer = std.Io.Timestamp.now(io, .real);
     var bytes_read: usize = 0;
     while (run) {
         _ = arena_allocs.reset(.retain_capacity);
@@ -1880,18 +1890,18 @@ pub fn main() !void {
                 const st = bt.bot.th_d.getStatus();
                 switch (st) {
                     .terminated => {
-                        const stream = std.net.Stream{ .handle = world.bot_threads[i].?.bot.fd };
+                        const stream = std.Io.net.Stream{ .socket = .{ .handle = world.bot_threads[i].?.bot.fd, .address = undefined } };
                         //Remove fd from epoll and kill the connection
-                        try std.posix.epoll_ctl(epoll_fd, std.os.linux.EPOLL.CTL_DEL, stream.handle, &event_structs[i]);
+                        _ = std.os.linux.epoll_ctl(epoll_fd, std.os.linux.EPOLL.CTL_DEL, stream.socket.handle, &event_structs[i]);
                         try world.removeBot(bt.bot.fd);
-                        stream.close();
+                        stream.close(world.io);
                         world.bot_threads[i] = null;
                     },
                     .terminated_waiting_for_restart, .waiting_for_ready => {
                         if (bt.bot.isReady()) {
                             std.debug.print("Starting bot\n", .{});
                             if (st == .terminated_waiting_for_restart)
-                                bt.bot.th_d.reload_mutex.lock();
+                                bt.bot.th_d.reload_mutex.lockUncancelable(io);
                             bt.bot.th_d.setStatus(.running);
                             if (bt.bot.script_filename) |sn| {
                                 bt.handle = try std.Thread.spawn(.{}, luaBotScript, .{
@@ -1907,12 +1917,14 @@ pub fn main() !void {
                 }
             }
         }
-        if (bps_timer.read() > std.time.ns_per_s) {
-            bps_timer.reset();
+
+        const bps_took = bps_timer.untilNow(io, .real).toSeconds();
+        if (bps_took > std.time.ns_per_s) {
+            bps_timer = .now(io, .real);
             //std.debug.print("KBps: {d}\n", .{@divTrunc(bytes_read, 1000)});
             bytes_read = 0;
         }
-        const e_count = std.posix.epoll_wait(epoll_fd, &events, 10);
+        const e_count = std.os.linux.epoll_wait(epoll_fd, &events, @intCast(events.len), 10);
         for (events[0..e_count]) |eve| {
             if (eve.data.fd == stdin_fd) {
                 var msg: [256]u8 = undefined;
@@ -1943,7 +1955,7 @@ pub fn main() !void {
                                 if (b == null) {
                                     const mb = try botJoin(alloc, bname, script_name, ip, port, world.reg.version_id, world);
                                     event_structs[i] = .{ .events = std.os.linux.EPOLL.IN, .data = .{ .fd = mb.fd } };
-                                    try std.posix.epoll_ctl(epoll_fd, std.os.linux.EPOLL.CTL_ADD, mb.fd, &event_structs[i]);
+                                    _ = std.os.linux.epoll_ctl(epoll_fd, std.os.linux.EPOLL.CTL_ADD, mb.fd, &event_structs[i]);
                                     try world.addBot(mb, @intCast(i));
 
                                     empty_slot = true;
@@ -1962,7 +1974,7 @@ pub fn main() !void {
                                         b.th_d.setStatus(.terminated);
                                     },
                                     .running => {
-                                        b.th_d.exit_mutex.unlock();
+                                        b.th_d.exit_mutex.unlock(io);
                                     },
                                     .terminated => {},
                                 }
@@ -1979,7 +1991,7 @@ pub fn main() !void {
                                         b.th_d.setStatus(.waiting_for_ready);
                                     },
                                     .running => {
-                                        b.th_d.reload_mutex.unlock();
+                                        b.th_d.reload_mutex.unlock(io);
                                     },
                                     .terminated, .terminated_waiting_for_restart, .waiting_for_ready => {},
                                 }
@@ -2022,8 +2034,8 @@ pub fn main() !void {
                 } else {
                     std.debug.print("Unknown command: \"{s}\"\n", .{key});
                     std.debug.print("Possible commands: \n", .{});
-                    inline for (@typeInfo(ConsoleCommands).@"enum".fields) |f| {
-                        std.debug.print("\t{s}\n", .{f.name});
+                    inline for (@typeInfo(ConsoleCommands).@"enum".field_names) |f| {
+                        std.debug.print("\t{s}\n", .{f});
                     }
                 }
                 continue;
