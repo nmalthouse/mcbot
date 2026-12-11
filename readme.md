@@ -4,7 +4,7 @@ Linux only because epoll() is used.
 [Lua API documentation](lua_doc.md)
 
 ## Running:
-        # Install zig version 0.15.2
+        # Install zig version 0.17.1
         # make sure you have the following libraries installed system-wide:
         # lua
         # 
@@ -14,10 +14,11 @@ Linux only because epoll() is used.
         git clone https://github.com/nmalthouse/mcbot.git
         cd mcbot
         git submodule update --init --recursive
-        cd ratgraph
-        ./setup_libs.sh
-        cd ..
-        zig build run
+
+        # find client.jar for 1.21.3, place it in the mcbot folder and name it client.jar
+        # mcbot will extract it to /tmp
+
+        zig build -Doptimize=fast run
 
 The file bot_config.lua sets port, ip, and bots that will be added.
 

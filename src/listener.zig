@@ -1296,11 +1296,8 @@ pub const ChunkMap = struct {
     }
 
     pub fn setBlock(self: *Self, pos: V3i, id: BLOCK_ID_INT) !void {
-        std.debug.print("start set\n", .{});
         self.rw_lock.lockUncancelable(self.io);
-        std.debug.print("locked\n", .{});
         defer self.rw_lock.unlock(self.io);
-        defer std.debug.print("unlock\n", .{});
         {
             const co = self.getChunkCoord(pos);
             try self.addNotify(co.x, co.z);

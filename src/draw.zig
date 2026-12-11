@@ -72,9 +72,8 @@ pub fn chunkRebuildThread(
         //TODO render chunk sections instead of chunk columns,
         //test for visibility
         //TODO for now this just spins
-        //const max_chunk_build_time = std.time.ns_per_s / 8;
-        const max_chunk_build_time = std.time.ns_per_s / 20 * 5;
-        try io.sleep(.fromNanoseconds(std.time.ns_per_s / 100), .real);
+        const max_chunk_build_time_ns = std.time.ns_per_s / (10);
+        try io.sleep(.fromNanoseconds(std.time.ns_per_s / 50), .real);
         var chunk_build_timer = std.Io.Timestamp.now(io, .real);
         var num_removed: usize = 0;
 
@@ -89,7 +88,7 @@ pub fn chunkRebuildThread(
             const num_item = cdata.rebuild_notify.items.len;
             for (cdata.rebuild_notify.items, 0..) |item, rebuild_i| {
                 const cbt = chunk_build_timer.untilNow(io, .real).toNanoseconds();
-                if (cbt > max_chunk_build_time) {
+                if (cbt > max_chunk_build_time_ns) {
                     num_removed = rebuild_i;
                     break;
                 }
@@ -249,9 +248,16 @@ pub fn chunkRebuildThread(
 }
 
 pub fn drawThread(alloc: std.mem.Allocator, world: *McWorld) std.Io.Cancelable!void {
-    drawThreadErr(alloc, world) catch {
+    drawThreadErr(alloc, world) catch |err| {
+        std.debug.print("draw died {t}\n", .{err});
+
         return error.Canceled;
     };
+}
+
+fn drawctx_font_preflush(ptr: ?*anyopaque) void {
+    const font: *graph.OnlineFont = @ptrCast(@alignCast(ptr orelse return));
+    font.syncBitmapToGL();
 }
 
 pub fn drawThreadErr(alloc: std.mem.Allocator, world: *McWorld) !void {
@@ -266,35 +272,64 @@ pub fn drawThreadErr(alloc: std.mem.Allocator, world: *McWorld) !void {
     var win = try graph.SDL.Window.createWindow("Debug mcbot Window", .{}, alloc, io);
     defer win.destroyWindow();
 
-    const mc_atlas = try mcBlockAtlas.buildAtlasGeneric(
-        alloc,
-        io,
-        std.Io.Dir.cwd(),
-        "res_pack",
-        world.reg.blocks,
-        "assets/minecraft/textures/block",
-        "debug/mc_atlas.png",
-    );
+    const zip_extract_dir = "/tmp/mcbot_client_jar";
+    //for blocks
+    //look for a $(block.name).json in assets/minecraft/models/block
+    //
+    //first key from "texures" is the name of a png to associate with block
+    //
+    //assets/minecraft/textures/(here is the key from models/block)
+
+    const cwd = std.Io.Dir.cwd();
+    //std.Io.Dir.deleteDirAbsolute(io, zip_extract_dir) catch {};
+
+    const client_dir = blk: {
+        if (std.Io.Dir.openDirAbsolute(io, zip_extract_dir, .{})) |zip_dir| {
+            break :blk zip_dir;
+        } else |_| {}
+
+        const client_dir = try cwd.createDirPathOpen(io, zip_extract_dir, .{});
+
+        var in_zip = try cwd.openFile(io, "client.jar", .{});
+        defer in_zip.close(io);
+        var read_buf: [2048]u8 = undefined;
+        var reader = in_zip.reader(io, &read_buf);
+
+        try std.zip.extract(client_dir, &reader, .{});
+        break :blk client_dir;
+    };
+    defer client_dir.close(io);
+
+    const mc_atlas = try mcBlockAtlas.buildAtlasBlocks(alloc, io, client_dir, world.reg.blocks, "debug/mc_atlas_new.png");
+    //const mc_atlas = try mcBlockAtlas.buildAtlasGeneric(
+    //    alloc,
+    //    io,
+    //    std.Io.Dir.cwd(),
+    //    "res_pack",
+    //    world.reg.blocks,
+    //    "assets/minecraft/textures/block",
+    //    "debug/mc_atlas.png",
+    //);
     defer mc_atlas.deinit(alloc);
 
     const item_atlas = try mcBlockAtlas.buildAtlasGeneric(
         alloc,
         io,
-        std.Io.Dir.cwd(),
-        "res_pack",
+        client_dir,
+        "assets/minecraft/textures",
         world.reg.items,
-        "assets/minecraft/textures/item",
-        "debug/mc_itematlas.bmp",
+        "item",
+        "debug/mc_itematlas.png",
     );
     defer item_atlas.deinit(alloc);
 
     var strbuf: [32]u8 = undefined;
     var fbs = std.Io.Writer.fixed(&strbuf);
 
-    var invtex = try graph.Texture.initFromImgFile(alloc, io, std.Io.Dir.cwd(), "res_pack/assets/minecraft/textures/gui/container/inventory.png", .{ .mag_filter = graph.gl.NEAREST });
+    var invtex = try graph.Texture.initFromImgFile(alloc, io, client_dir, "assets/minecraft/textures/gui/container/inventory.png", .{ .mag_filter = graph.gl.NEAREST });
     defer invtex.deinit();
 
-    var invtex2 = try graph.Texture.initFromImgFile(alloc, io, std.Io.Dir.cwd(), "res_pack/assets/minecraft/textures/gui/container/shulker_box.png", .{});
+    var invtex2 = try graph.Texture.initFromImgFile(alloc, io, client_dir, "assets/minecraft/textures/gui/container/shulker_box.png", .{});
     defer invtex2.deinit();
 
     var camera = graph.Camera3D{};
@@ -328,11 +363,14 @@ pub fn drawThreadErr(alloc: std.mem.Allocator, world: *McWorld) !void {
     var draw_nodes: bool = false;
 
     const bot1 = &(world.bot_threads[0].?.bot);
-    const tp: graph.ImmediateDrawingContext.TextParam = .{ .color = 0xffffffff, .px_size = 16, .font = &font.font };
+    const tp: graph.ImmediateDrawingContext.TextParam = .{ .color = 0xff, .px_size = font.font.font_size, .font = &font.font };
     //const grass_block_id = world.reg.getBlockFromName("grass_block");
 
     var gctx = try graph.ImmediateDrawingContext.init(alloc, &win.shaderctx);
     defer gctx.deinit();
+    defer gctx.preflush_cb_ptr = null;
+    gctx.preflush_cb_ptr = @ptrCast(&font);
+    gctx.preflush_cb = drawctx_font_preflush;
     var cubes = Cubes.init(alloc, mc_atlas.texture, graph.ImmediateDrawingContext.textured_tri_3d_shader);
     defer cubes.deinit();
 
