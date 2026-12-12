@@ -64,15 +64,22 @@ pub fn chunkRebuildThread(
     world: *McWorld,
     bot1: *Bot,
     ctx: *DrawStuff.RebuildContext,
-    mc_atlas: *const mcBlockAtlas.McAtlas,
+    mc_atlas: *const mcBlockAtlas.McAtlasBlock,
 ) !void {
+    var average: i96 = 0;
+    var avg_count: i96 = 0;
+    defer {
+        if (avg_count > 0) {
+            std.debug.print("average chunk build time: {d} us\n", .{@as(f64, @floatFromInt(@divFloor(average, avg_count))) / std.time.ns_per_us});
+        }
+    }
     defer std.debug.print("chunk rebuild exited\n", .{});
     const io = world.io;
     while (true) {
         //TODO render chunk sections instead of chunk columns,
         //test for visibility
         //TODO for now this just spins
-        const max_chunk_build_time_ns = std.time.ns_per_s / (10);
+        const max_chunk_build_time_ns = std.time.ns_per_s / (60);
         try io.sleep(.fromNanoseconds(std.time.ns_per_s / 50), .real);
         var chunk_build_timer = std.Io.Timestamp.now(io, .real);
         var num_removed: usize = 0;
@@ -94,11 +101,25 @@ pub fn chunkRebuildThread(
                 }
                 defer num_removed += 1;
 
-                var new_verts = std.ArrayList(CubeVert).empty;
-                errdefer new_verts.deinit(alloc);
-                var new_index = std.ArrayList(u32).empty;
-                errdefer new_index.deinit(alloc);
                 var should_delete: bool = false;
+                var this_chunk_timer = std.Io.Timestamp.now(io, .real);
+                defer {
+                    const took = this_chunk_timer.untilNow(io, .real).toNanoseconds();
+                    average += took;
+                    avg_count += 1;
+                }
+                var fake_cubes: Cubes = .{
+                    .vertices = .empty,
+                    .indicies = .empty,
+                    .alloc = alloc,
+                    .shader = undefined,
+                    .texture = undefined,
+                    .vao = undefined,
+                    .vbo = undefined,
+                    .ebo = undefined,
+                };
+                errdefer fake_cubes.vertices.deinit(alloc);
+                errdefer fake_cubes.indicies.deinit(alloc);
 
                 if (cdata.x.get(item.x)) |xx| {
                     if (xx.get(item.y)) |chunk| {
@@ -120,14 +141,6 @@ pub fn chunkRebuildThread(
                                         continue;
                                     //const colors = if (bid == grass_block_id) [_]u32{0x77c05aff} ** 6 else null;
                                     //const cc = [_]u32{0xffffffff} ** 6;
-                                    const cc = [6]u32{
-                                        0xffffffff,
-                                        0x222222ff,
-                                        0x888888ff,
-                                        0x777777ff,
-                                        0x999999ff,
-                                        0x888888ff,
-                                    };
                                     const co = block.pos;
                                     const x = co.x + item.x * 16;
                                     const y = (co.y + @as(i32, @intCast(sec_i)) * 16) + cdata.y_offset;
@@ -135,77 +148,42 @@ pub fn chunkRebuildThread(
                                     const fx: f32 = @floatFromInt(x);
                                     const fy: f32 = @floatFromInt(y);
                                     const fz: f32 = @floatFromInt(z);
-                                    const cb = cubeVert;
-                                    const sx = 1;
-                                    const sy = 1;
-                                    const sz = 1;
-                                    const ti = 0;
 
-                                    const un = graph.GL.normalizeTexRect(mc_atlas.getTextureRec(bid), @as(i32, @intCast(mc_atlas.texture.w)), @as(i32, @intCast(mc_atlas.texture.h)));
-                                    const uxx = un.x + un.w;
-                                    const uyy = un.y + un.h;
-                                    if (cdata.getBlockLockOwned(V3i.new(x, y + 1, z)) orelse 0 == 0) {
-                                        const ind: u32 = @intCast(new_verts.items.len);
-                                        try new_index.appendSlice(alloc, &[6]u32{ ind + 0, ind + 1, ind + 3, ind + 1, ind + 2, ind + 3 });
-                                        try new_verts.appendSlice(alloc, &.{
-                                            cb(fx, fy + sy, fz, un.x, uyy, 0, 1, 0, cc[3], 1, 0, 0, ti),
-                                            cb(fx, fy + sy, fz + sz, un.x, un.y, 0, 1, 0, cc[3], 1, 0, 0, ti),
-                                            cb(fx + sx, fy + sy, fz + sz, uxx, un.y, 0, 1, 0, cc[3], 1, 0, 0, ti),
-                                            cb(fx + sx, fy + sy, fz, uxx, uyy, 0, 1, 0, cc[3], 1, 0, 0, ti),
-                                        });
-                                    }
+                                    //up down north south east west
+                                    const occlusion: [6]bool = .{
+                                        (cdata.getBlockLockOwned(V3i.new(x, y + 1, z)) orelse 0 == 0),
+                                        (cdata.getBlockLockOwned(V3i.new(x, y - 1, z)) orelse 0 == 0),
+                                        (cdata.getBlockLockOwned(V3i.new(x, y, z - 1)) orelse 0 == 0),
+                                        (cdata.getBlockLockOwned(V3i.new(x, y, z + 1)) orelse 0 == 0),
+                                        (cdata.getBlockLockOwned(V3i.new(x + 1, y, z)) orelse 0 == 0),
+                                        (cdata.getBlockLockOwned(V3i.new(x - 1, y, z)) orelse 0 == 0),
+                                    };
 
-                                    if (cdata.getBlockLockOwned(V3i.new(x, y - 1, z)) orelse 0 == 0) {
-                                        const ind: u32 = @intCast(new_verts.items.len);
-                                        try new_index.appendSlice(alloc, &[6]u32{ ind + 0, ind + 1, ind + 3, ind + 1, ind + 2, ind + 3 });
-                                        try new_verts.appendSlice(alloc, &.{
-                                            cb(fx + sx, fy, fz, uxx, uyy, 0, -1, 0, cc[2], 1, 0, 0, ti),
-                                            cb(fx + sx, fy, fz + sz, uxx, un.y, 0, -1, 0, cc[2], 1, 0, 0, ti),
-                                            cb(fx, fy, fz + sz, un.x, un.y, 0, -1, 0, cc[2], 1, 0, 0, ti),
-                                            cb(fx, fy, fz, un.x, uyy, 0, -1, 0, cc[2], 1, 0, 0, ti),
-                                        });
-                                    }
+                                    if (mc_atlas.getModel(bid)) |model| {
+                                        for (model.cubes) |bcube| {
+                                            for (bcube.faces, occlusion, 0..) |face, vis, fii| {
+                                                if (!vis or face.atlas_index == std.math.maxInt(u16)) continue;
 
-                                    if (cdata.getBlockLockOwned(V3i.new(x + 1, y, z)) orelse 0 == 0) {
-                                        const ind: u32 = @intCast(new_verts.items.len);
-                                        try new_index.appendSlice(alloc, &[6]u32{ ind + 0, ind + 1, ind + 3, ind + 1, ind + 2, ind + 3 });
-                                        try new_index.appendSlice(alloc, &[6]u32{ ind + 0, ind + 1, ind + 3, ind + 1, ind + 2, ind + 3 });
-                                        try new_verts.appendSlice(alloc, &.{
-                                            cb(fx + sx, fy + sy, fz + sz, un.x, uyy, 1, 0, 0, cc[5], 0, -1, 0, ti),
-                                            cb(fx + sx, fy, fz + sz, un.x, un.y, 1, 0, 0, cc[5], 0, -1, 0, ti),
-                                            cb(fx + sx, fy, fz, uxx, un.y, 1, 0, 0, cc[5], 0, -1, 0, ti),
-                                            cb(fx + sx, fy + sy, fz, uxx, uyy, 1, 0, 0, cc[5], 0, -1, 0, ti),
-                                        });
-                                    }
-                                    if (cdata.getBlockLockOwned(V3i.new(x - 1, y, z)) orelse 0 == 0) {
-                                        const ind: u32 = @intCast(new_verts.items.len);
-                                        try new_index.appendSlice(alloc, &[6]u32{ ind + 0, ind + 1, ind + 3, ind + 1, ind + 2, ind + 3 });
-                                        try new_verts.appendSlice(alloc, &.{
-                                            cb(fx, fy + sy, fz, uxx, uyy, -1, 0, 0, cc[4], 0, 1, 0, ti),
-                                            cb(fx, fy, fz, uxx, un.y, -1, 0, 0, cc[4], 0, 1, 0, ti),
-                                            cb(fx, fy, fz + sz, un.x, un.y, -1, 0, 0, cc[4], 0, 1, 0, ti),
-                                            cb(fx, fy + sy, fz + sz, un.x, uyy, -1, 0, 0, cc[4], 0, 1, 0, ti),
-                                        });
-                                    }
-                                    if (cdata.getBlockLockOwned(V3i.new(x, y, z + 1)) orelse 0 == 0) {
-                                        const ind: u32 = @intCast(new_verts.items.len);
-                                        try new_index.appendSlice(alloc, &[6]u32{ ind + 0, ind + 1, ind + 3, ind + 1, ind + 2, ind + 3 });
-                                        try new_verts.appendSlice(alloc, &.{
-                                            cb(fx, fy + sy, fz + sz, un.x, uyy, 0, 0, 1, cc[1], 1, 0, 0, ti), //3
-                                            cb(fx, fy, fz + sz, un.x, un.y, 0, 0, 1, cc[1], 1, 0, 0, ti), //2
-                                            cb(fx + sx, fy, fz + sz, uxx, un.y, 0, 0, 1, cc[1], 1, 0, 0, ti), //1
-                                            cb(fx + sx, fy + sy, fz + sz, uxx, uyy, 0, 0, 1, cc[1], 1, 0, 0, ti), //0
-                                        });
-                                    }
-                                    if (cdata.getBlockLockOwned(V3i.new(x, y, z - 1)) orelse 0 == 0) {
-                                        const ind: u32 = @intCast(new_verts.items.len);
-                                        try new_index.appendSlice(alloc, &[6]u32{ ind + 0, ind + 1, ind + 3, ind + 1, ind + 2, ind + 3 });
-                                        try new_verts.appendSlice(alloc, &.{
-                                            cb(fx + sx, fy + sy, fz, uxx, uyy, 0, 0, -1, cc[0], 1, 0, 0, ti), //0
-                                            cb(fx + sx, fy, fz, uxx, un.y, 0, 0, -1, cc[0], 1, 0, 0, ti), //1
-                                            cb(fx, fy, fz, un.x, un.y, 0, 0, -1, cc[0], 1, 0, 0, ti), //2
-                                            cb(fx, fy + sy, fz, un.x, uyy, 0, 0, -1, cc[0], 1, 0, 0, ti), //3
-                                        });
+                                                var tr = mc_atlas.getTextureFromIdx(face.atlas_index);
+                                                tr.x += face.uv[0];
+                                                tr.y += face.uv[1];
+                                                tr.w = face.uv[2] - face.uv[0];
+                                                tr.h = face.uv[3] - face.uv[1];
+                                                const un = graph.GL.normalizeTexRect(tr, @as(i32, @intCast(mc_atlas.texture.w)), @as(i32, @intCast(mc_atlas.texture.h)));
+                                                const uv = [4]f32{ un.x, un.y, un.x + un.w, un.y + un.h };
+
+                                                try fake_cubes.cubeFace(
+                                                    fx + bcube.pos.data[0],
+                                                    fy + bcube.pos.data[1],
+                                                    fz + bcube.pos.data[2],
+                                                    bcube.ext.data[0],
+                                                    bcube.ext.data[1],
+                                                    bcube.ext.data[2],
+                                                    @fromBackingInt(@as(u3, @intCast(fii))),
+                                                    uv,
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -227,8 +205,8 @@ pub fn chunkRebuildThread(
                     } else {
                         try ctx.ready.append(.{
                             .delete = false,
-                            .vertex_array = new_verts,
-                            .index_array = new_index,
+                            .vertex_array = fake_cubes.vertices,
+                            .index_array = fake_cubes.indicies,
                             .cx = item.x,
                             .cy = item.y,
                         });
@@ -269,6 +247,11 @@ pub fn drawThreadErr(alloc: std.mem.Allocator, world: *McWorld) !void {
     defer inv_map.deinit();
     const io = world.io;
 
+    // track the chunks we need to gl.setData on,
+    // we do this outside of the critical section since setData is expensive?
+    var rebuild_list = std.ArrayList(struct { i32, i32 }).empty;
+    defer rebuild_list.deinit(alloc);
+
     var win = try graph.SDL.Window.createWindow("Debug mcbot Window", .{}, alloc, io);
     defer win.destroyWindow();
 
@@ -300,7 +283,7 @@ pub fn drawThreadErr(alloc: std.mem.Allocator, world: *McWorld) !void {
     };
     defer client_dir.close(io);
 
-    const mc_atlas = try mcBlockAtlas.buildAtlasBlocks(alloc, io, client_dir, world.reg.blocks, "debug/mc_atlas_new.png");
+    var mc_atlas = try mcBlockAtlas.buildAtlasBlocks(alloc, io, client_dir, world.reg.blocks, &world.str_store, "debug/mc_atlas_new.png");
     //const mc_atlas = try mcBlockAtlas.buildAtlasGeneric(
     //    alloc,
     //    io,
@@ -559,28 +542,38 @@ pub fn drawThreadErr(alloc: std.mem.Allocator, world: *McWorld) !void {
             }
         }
 
-        if (rebuild_ctx.ready_mutex.tryLock()) {
-            defer rebuild_ctx.ready_mutex.unlock(io);
-            for (rebuild_ctx.ready.items) |rd| {
-                const vx = try vert_map.map.getOrPut(rd.cx);
-                if (!vx.found_existing) {
-                    vx.value_ptr.* = DrawStuff.VertMapxT.init(alloc);
+        {
+            rebuild_list.clearRetainingCapacity();
+            if (rebuild_ctx.ready_mutex.tryLock()) {
+                defer rebuild_ctx.ready_mutex.unlock(io);
+                for (rebuild_ctx.ready.items) |rd| {
+                    const vx = try vert_map.map.getOrPut(rd.cx);
+                    if (!vx.found_existing) {
+                        vx.value_ptr.* = DrawStuff.VertMapxT.init(alloc);
+                    }
+                    const vz = try vx.value_ptr.getOrPut(rd.cy);
+                    if (!vz.found_existing) {
+                        vz.value_ptr.cubes = Cubes.init(alloc, mc_atlas.texture, graph.ImmediateDrawingContext.textured_tri_3d_shader);
+                    }
+                    if (rd.delete) {
+                        vz.value_ptr.cubes.deinit();
+                        _ = vx.value_ptr.remove(rd.cy);
+                    } else {
+                        vz.value_ptr.cubes.deinit();
+                        vz.value_ptr.cubes.vertices = rd.vertex_array.?;
+                        vz.value_ptr.cubes.indicies = rd.index_array.?;
+                        try rebuild_list.append(alloc, .{ rd.cx, rd.cy });
+                    }
                 }
-                const vz = try vx.value_ptr.getOrPut(rd.cy);
-                if (!vz.found_existing) {
-                    vz.value_ptr.cubes = Cubes.init(alloc, mc_atlas.texture, graph.ImmediateDrawingContext.textured_tri_3d_shader);
-                }
-                if (rd.delete) {
-                    vz.value_ptr.cubes.deinit();
-                    _ = vx.value_ptr.remove(rd.cy);
-                } else {
-                    vz.value_ptr.cubes.deinit();
-                    vz.value_ptr.cubes.vertices = rd.vertex_array.?;
-                    vz.value_ptr.cubes.indicies = rd.index_array.?;
-                    vz.value_ptr.cubes.setData();
-                }
+                try rebuild_ctx.ready.resize(0);
             }
-            try rebuild_ctx.ready.resize(0);
+
+            for (rebuild_list.items) |rb| {
+                const vx = vert_map.map.getPtr(rb[0]) orelse continue;
+                const vz = vx.getPtr(rb[1]) orelse continue;
+
+                vz.cubes.setData();
+            }
         }
 
         { //Draw the chunks
@@ -729,7 +722,7 @@ pub fn drawThreadErr(alloc: std.mem.Allocator, world: *McWorld) !void {
 }
 fn drawInventory(
     gctx: *graph.ImmediateDrawingContext,
-    block_atlas: *const mcBlockAtlas.McAtlas,
+    block_atlas: *const mcBlockAtlas.McAtlasBlock,
     item_atlas: *const mcBlockAtlas.McAtlas,
     reg: *const Reg.DataReg,
     area: graph.Rect,
@@ -922,6 +915,75 @@ pub const Cubes = struct {
             tr,
             null,
         );
+    }
+
+    //face is 0-5
+    //up down north south east west
+    pub fn cubeFace(self: *Self, fx: f32, fy: f32, fz: f32, sx: f32, sy: f32, sz: f32, face: enum { up, down, north, south, east, west }, uv: [4]f32) !void {
+        const cc = [6]u32{
+            0xffffffff,
+            0x222222ff,
+            0x888888ff,
+            0x777777ff,
+            0x999999ff,
+            0x888888ff,
+        };
+        const ti = 0;
+        const cb = cubeVert;
+        const ind: u32 = @intCast(self.vertices.items.len);
+        try self.indicies.appendSlice(self.alloc, &[6]u32{ ind + 0, ind + 1, ind + 3, ind + 1, ind + 2, ind + 3 });
+        const alloc = self.alloc;
+        const new_verts = &self.vertices;
+        switch (face) {
+            .up => {
+                try self.vertices.appendSlice(self.alloc, &.{
+                    cb(fx, fy + sy, fz, uv[0], uv[3], 0, 1, 0, cc[3], 1, 0, 0, ti),
+                    cb(fx, fy + sy, fz + sz, uv[0], uv[1], 0, 1, 0, cc[3], 1, 0, 0, ti),
+                    cb(fx + sx, fy + sy, fz + sz, uv[2], uv[1], 0, 1, 0, cc[3], 1, 0, 0, ti),
+                    cb(fx + sx, fy + sy, fz, uv[2], uv[3], 0, 1, 0, cc[3], 1, 0, 0, ti),
+                });
+            },
+            .down => {
+                try new_verts.appendSlice(alloc, &.{
+                    cb(fx + sx, fy, fz, uv[2], uv[3], 0, -1, 0, cc[2], 1, 0, 0, ti),
+                    cb(fx + sx, fy, fz + sz, uv[2], uv[1], 0, -1, 0, cc[2], 1, 0, 0, ti),
+                    cb(fx, fy, fz + sz, uv[0], uv[1], 0, -1, 0, cc[2], 1, 0, 0, ti),
+                    cb(fx, fy, fz, uv[0], uv[3], 0, -1, 0, cc[2], 1, 0, 0, ti),
+                });
+            },
+            .east => {
+                try new_verts.appendSlice(alloc, &.{
+                    cb(fx + sx, fy + sy, fz + sz, uv[0], uv[3], 1, 0, 0, cc[5], 0, -1, 0, ti),
+                    cb(fx + sx, fy, fz + sz, uv[0], uv[1], 1, 0, 0, cc[5], 0, -1, 0, ti),
+                    cb(fx + sx, fy, fz, uv[2], uv[1], 1, 0, 0, cc[5], 0, -1, 0, ti),
+                    cb(fx + sx, fy + sy, fz, uv[2], uv[3], 1, 0, 0, cc[5], 0, -1, 0, ti),
+                });
+            },
+            .west => {
+                try new_verts.appendSlice(alloc, &.{
+                    cb(fx, fy + sy, fz, uv[2], uv[3], -1, 0, 0, cc[4], 0, 1, 0, ti),
+                    cb(fx, fy, fz, uv[2], uv[1], -1, 0, 0, cc[4], 0, 1, 0, ti),
+                    cb(fx, fy, fz + sz, uv[0], uv[1], -1, 0, 0, cc[4], 0, 1, 0, ti),
+                    cb(fx, fy + sy, fz + sz, uv[0], uv[3], -1, 0, 0, cc[4], 0, 1, 0, ti),
+                });
+            },
+            .north => {
+                try new_verts.appendSlice(alloc, &.{
+                    cb(fx + sx, fy + sy, fz, uv[2], uv[3], 0, 0, -1, cc[0], 1, 0, 0, ti), //0
+                    cb(fx + sx, fy, fz, uv[2], uv[1], 0, 0, -1, cc[0], 1, 0, 0, ti), //1
+                    cb(fx, fy, fz, uv[0], uv[1], 0, 0, -1, cc[0], 1, 0, 0, ti), //2
+                    cb(fx, fy + sy, fz, uv[0], uv[3], 0, 0, -1, cc[0], 1, 0, 0, ti), //3
+                });
+            },
+            .south => {
+                try new_verts.appendSlice(alloc, &.{
+                    cb(fx, fy + sy, fz + sz, uv[0], uv[3], 0, 0, 1, cc[1], 1, 0, 0, ti), //3
+                    cb(fx, fy, fz + sz, uv[0], uv[1], 0, 0, 1, cc[1], 1, 0, 0, ti), //2
+                    cb(fx + sx, fy, fz + sz, uv[2], uv[1], 0, 0, 1, cc[1], 1, 0, 0, ti), //1
+                    cb(fx + sx, fy + sy, fz + sz, uv[2], uv[3], 0, 0, 1, cc[1], 1, 0, 0, ti), //0
+                });
+            },
+        }
     }
 
     pub fn cube(self: *Self, px: f32, py: f32, pz: f32, sx: f32, sy: f32, sz: f32, tr: Rect, ti: u16) !void {

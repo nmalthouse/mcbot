@@ -331,6 +331,11 @@ pub const Block = struct {
 pub const BlocksJson = []Block;
 
 pub const DataReg = struct {
+    const StateLutItem = struct {
+        const nullBlock = StateLutItem{ .block = std.math.maxInt(BlockId) };
+
+        block: BlockId,
+    };
     const Self = @This();
     pub const ItemCategories = struct {
         alloc: std.mem.Allocator,
@@ -357,7 +362,10 @@ pub const DataReg = struct {
         }
     };
 
+    //TODO remove this?
     statelist: std.ArrayList(Block.State),
+    /// map StateId to block info
+    state_lut: std.ArrayList(StateLutItem),
 
     io: std.Io,
     alloc: std.mem.Allocator,
@@ -419,6 +427,8 @@ pub const DataReg = struct {
 
         const blocks = try alloc.alloc(Block, block.value.len);
 
+        var state_lut = std.ArrayList(StateLutItem).empty;
+
         var empty = std.ArrayList(BlockId).empty;
         const h = std.hash.Wyhash.hash;
         var statetable = std.HashMap(Block.State, usize, Block.State.Context, std.hash_map.default_max_load_percentage).init(alloc);
@@ -427,6 +437,12 @@ pub const DataReg = struct {
         for (block.value, 0..) |b, i| {
             if (b.boundingBox == .empty)
                 try empty.append(alloc, b.id);
+
+            if (b.maxStateId >= state_lut.items.len) { //append empty
+                try state_lut.appendNTimes(alloc, .nullBlock, 1 + b.maxStateId - state_lut.items.len);
+            }
+            for (b.minStateId..b.maxStateId + 1) |si|
+                state_lut.items[si] = .{ .block = b.id };
 
             const state_list = try alloc.alloc(usize, b.states.len);
             for (b.states, 0..) |st, si| {
@@ -494,6 +510,7 @@ pub const DataReg = struct {
             foods[i] = f;
         }
 
+        std.debug.print("number of states {d} {d}\n", .{ state_lut.items.len, blocks.len });
         const ret = Self{
             .io = io,
             .rec_map = rec_map,
@@ -510,6 +527,7 @@ pub const DataReg = struct {
             .materials = try Materials.initFromJson(alloc, mat.value),
             .empty_block_ids = empty,
             .statelist = statelist,
+            .state_lut = state_lut,
 
             .ent_j = ent,
             .rec_j = rec,
@@ -591,6 +609,7 @@ pub const DataReg = struct {
         self.item_name_map.deinit();
         self.block_name_map.deinit();
         self.materials.deinit();
+        self.state_lut.deinit(self.alloc);
         self.empty_block_ids.deinit(self.alloc);
         self.ent_j.deinit();
         self.alloc.free(self.foods);
@@ -633,15 +652,27 @@ pub const DataReg = struct {
     }
 
     pub fn getBlockFromState(self: *const Self, state_id: StateId) Block {
-        var block: Block = undefined;
-        block.minStateId = state_id;
-        block.maxStateId = 0;
+        if (false) {
+            var block: Block = undefined;
+            block.minStateId = state_id;
+            block.maxStateId = 0;
 
-        const index = std.sort.binarySearch(Block, self.blocks, block, Block.compareStateIds) orelse unreachable;
-        return self.blocks[index];
+            const index = std.sort.binarySearch(Block, self.blocks, block, Block.compareStateIds) orelse unreachable;
+            return self.blocks[index];
+        } else {
+            const b = self.state_lut.items[state_id];
+
+            if (b.block == std.math.maxInt(BlockId)) {
+                std.debug.print("bad state {d}\n", .{state_id});
+                return self.blocks[0];
+            }
+
+            return self.blocks[b.block];
+        }
     }
 
     pub fn getEntity(self: *const Self, ent_id: EntId) ?Entity {
+        //TODO what is this garbage
         for (self.entities) |ent| {
             if (ent.id == ent_id)
                 return ent;
