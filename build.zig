@@ -36,10 +36,12 @@ pub fn build(b: *std.Build) void {
     const update_protocol_step = b.step("update-protocol", "update src/protocol_gen.zig to latest");
     update_protocol_step.dependOn(&wf.step);
 
+    const do_testing = false;
+    const root = if (do_testing) "src/tests.zig" else "src/main.zig";
     const exe = b.addExecutable(.{
         .name = "mcbot",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
+            .root_source_file = b.path(root),
             .target = target,
             .optimize = optimize,
             .link_libc = true,

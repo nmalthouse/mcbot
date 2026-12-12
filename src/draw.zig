@@ -150,13 +150,14 @@ pub fn chunkRebuildThread(
                                     const fz: f32 = @floatFromInt(z);
 
                                     //up down north south east west
-                                    const occlusion: [6]bool = .{
-                                        (cdata.getBlockLockOwned(V3i.new(x, y + 1, z)) orelse 0 == 0),
-                                        (cdata.getBlockLockOwned(V3i.new(x, y - 1, z)) orelse 0 == 0),
-                                        (cdata.getBlockLockOwned(V3i.new(x, y, z - 1)) orelse 0 == 0),
-                                        (cdata.getBlockLockOwned(V3i.new(x, y, z + 1)) orelse 0 == 0),
-                                        (cdata.getBlockLockOwned(V3i.new(x + 1, y, z)) orelse 0 == 0),
-                                        (cdata.getBlockLockOwned(V3i.new(x - 1, y, z)) orelse 0 == 0),
+                                    const occlusion: [6]u16 = .{
+                                        (cdata.getBlockLockOwned(V3i.new(x, y + 1, z)) orelse 0),
+                                        (cdata.getBlockLockOwned(V3i.new(x, y, z - 1)) orelse 0),
+                                        (cdata.getBlockLockOwned(V3i.new(x + 1, y, z)) orelse 0),
+
+                                        (cdata.getBlockLockOwned(V3i.new(x, y - 1, z)) orelse 0),
+                                        (cdata.getBlockLockOwned(V3i.new(x, y, z + 1)) orelse 0),
+                                        (cdata.getBlockLockOwned(V3i.new(x - 1, y, z)) orelse 0),
                                     };
                                     const ambient_default = [6]u32{
                                         0xffffffff,
@@ -172,7 +173,11 @@ pub fn chunkRebuildThread(
                                         for (model.cubes) |bcube| {
                                             for (bcube.faces, occlusion, 0..) |face, vis, fii| {
                                                 if (face.atlas_index == std.math.maxInt(u16)) continue;
-                                                if (!vis and face.cull_face != null) continue;
+                                                const dir: mcBlockAtlas.Direction = @fromBackingInt(@intCast(fii));
+
+                                                if (mc_atlas.isOccluding(vis, dir)) continue;
+
+                                                //if (vis != 0) continue;
 
                                                 var tr = mc_atlas.getTextureFromIdx(face.atlas_index);
                                                 tr.x += face.uv[0];
@@ -191,7 +196,7 @@ pub fn chunkRebuildThread(
                                                     bcube.ext.data[0],
                                                     bcube.ext.data[1],
                                                     bcube.ext.data[2],
-                                                    @fromBackingInt(@as(u3, @intCast(fii))),
+                                                    dir,
                                                     uv,
                                                     col,
                                                 );
@@ -338,6 +343,9 @@ pub fn drawThreadErr(alloc: std.mem.Allocator, world: *McWorld) !void {
     defer invtex2.deinit();
 
     var camera = graph.Camera3D{};
+    camera.near = 1.0 / 16.0;
+    camera.far = 16 * 32;
+
     camera.pos.data = [_]f32{ -2.20040695e+02, 6.80385284e+01, 1.00785331e+02 };
     win.grabMouse(true);
 
@@ -944,7 +952,7 @@ pub const Cubes = struct {
 
     //face is 0-5
     //up down north south east west
-    pub fn cubeFace(self: *Self, fx: f32, fy: f32, fz: f32, sx: f32, sy: f32, sz: f32, face: enum { up, down, north, south, east, west }, uv: [4]f32, tint: [6]u32) !void {
+    pub fn cubeFace(self: *Self, fx: f32, fy: f32, fz: f32, sx: f32, sy: f32, sz: f32, face: mcBlockAtlas.Direction, uv: [4]f32, tint: [6]u32) !void {
         const cc = tint;
         const ti = 0;
         const cb = cubeVert;

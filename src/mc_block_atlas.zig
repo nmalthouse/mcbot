@@ -4,12 +4,13 @@ const StringStorage = graph.StringStorage;
 const dreg = @import("data_reg.zig");
 const Vec3 = graph.za.Vec3;
 
-const Direction = enum {
+pub const Direction = enum {
     up,
-    down,
     north,
-    south,
     east,
+
+    down,
+    south,
     west,
 };
 
@@ -21,12 +22,13 @@ const BlockModelJson = struct {
         tintindex: i8 = -1,
     };
     const Element = struct {
-        const Faces = struct {
+        const Faces = struct { //the order of this must match Direction
             up: ?Face = null,
-            down: ?Face = null,
             north: ?Face = null,
-            south: ?Face = null,
             east: ?Face = null,
+
+            down: ?Face = null,
+            south: ?Face = null,
             west: ?Face = null,
         };
         from: [3]f32,
@@ -75,16 +77,19 @@ const BlockModel = struct {
     ambientocclusion: bool = true,
     cubes: []const BlockCube,
 
+    occludes: [6]bool,
+
     pub fn deinit(self: *BlockModel, alloc: std.mem.Allocator) void {
         alloc.free(self.cubes);
     }
 
     pub fn initFromJson(alloc: std.mem.Allocator, jm: BlockModelJson, png_map: anytype, debug_name: []const u8) !@This() {
         const cubes_ = try alloc.alloc(BlockCube, jm.elements.len);
+        var occludes: [6]bool = @splat(false);
 
         for (jm.elements, cubes_) |elm, *cube| {
-            const from = (Vec3{ .data = elm.from }).scale(1.0 / 16.0);
-            const to = (Vec3{ .data = elm.to }).scale(1.0 / 16.0);
+            const from = (Vec3{ .data = elm.from });
+            const to = (Vec3{ .data = elm.to });
             cube.* = .{
                 .pos = from,
                 .ext = to.sub(from),
@@ -102,6 +107,10 @@ const BlockModel = struct {
                                 .cull_face = f.cullface,
                                 .tint = f.tintindex != -1,
                             };
+                            if (cube.pos.eql(.new(0, 0, 0)) and cube.ext.eql(.new(16, 16, 16))) { //small hack, only do full blocks for now
+
+                                occludes[i] = true;
+                            }
                         }
                     } else {
                         _ = debug_name;
@@ -109,9 +118,12 @@ const BlockModel = struct {
                     }
                 }
             }
+            cube.pos = cube.pos.scale(1.0 / 16.0);
+            cube.ext = cube.ext.scale(1.0 / 16.0);
         }
 
         return .{
+            .occludes = occludes,
             .ambientocclusion = jm.ambientocclusion,
             .cubes = cubes_,
         };
@@ -272,6 +284,17 @@ pub const McAtlasBlock = struct {
             @as(f32, @floatFromInt(self.entry_w)),
             @as(f32, @floatFromInt(self.entry_w)),
         );
+    }
+
+    /// direction is your faces direction
+    pub fn isOccluding(self: *const @This(), stateid: u32, direction: Direction) bool {
+        if (self.getModelFromState(stateid)) |mod| {
+            const other = ((@as(u8, @backingInt(direction)) + 3) % 6);
+
+            return mod.occludes[other];
+        }
+
+        return false;
     }
 
     pub fn getModelFromState(self: *const @This(), stateid: u32) ?BlockModel {
