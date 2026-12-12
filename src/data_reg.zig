@@ -275,6 +275,28 @@ pub const Block = struct {
             },
             enum_: []const []const u8,
         },
+
+        pub fn stringToState(s: State, string: []const u8) u32 {
+            const eql = std.mem.eql;
+            switch (s.type) {
+                .boolean => {
+                    // its reversed
+                    return if (eql(u8, string, "true")) 0 else 1;
+                },
+                .enum_ => |en| {
+                    for (en, 0..) |tag, i| {
+                        if (eql(u8, string, tag)) {
+                            return @intCast(i);
+                        }
+                    }
+                    return 0;
+                },
+                .int => |int| {
+                    const v = std.fmt.parseInt(u8, string, 10) catch return 0;
+                    return if (v < int.min or v > int.max) 0 else v - int.min;
+                },
+            }
+        }
     };
 
     id: BlockId,
@@ -326,6 +348,88 @@ pub const Block = struct {
             }
         }
         return null;
+    }
+
+    //predicate: "facing=east,half=bottom,shape=outer_right"
+    pub fn getStateIdFromJsonString(
+        self: Block,
+        state_common: []const State,
+        predicate: []const u8,
+        out: *std.ArrayList(StateId),
+        alloc: std.mem.Allocator,
+    ) ![]const StateId {
+        var seen: [16]bool = @splat(false);
+        var weights: [16]usize = @splat(0);
+
+        // block state is a mixed radix number
+        //
+        // S-1 = 1
+        // W-1 = 1
+        // Wn = S(n-1) * W(n-1)
+        //
+        // num value   S = [3, 2, 4, 2]
+        // Weight      W = [1, 3, 6, 24]
+
+        var total: usize = 0;
+        var vals = std.mem.tokenizeScalar(u8, predicate, ',');
+        outer: while (vals.next()) |val| {
+            if (std.mem.findScalar(u8, val, '=')) |eql| {
+                const state_name = val[0..eql];
+                const state_val = val[eql + 1 ..];
+
+                var weight: usize = 1;
+                var i: usize = self.states.len;
+                while (i > 0) : (i -= 1) {
+                    const state = state_common[self.states[i - 1]];
+                    weights[i - 1] = weight;
+                    if (std.mem.eql(u8, state.name, state_name)) {
+                        seen[i - 1] = true;
+                        total += state.stringToState(state_val) * weight;
+
+                        continue :outer;
+                    }
+
+                    weight *= state.numValues();
+                }
+            }
+        }
+        total += self.minStateId; //At this point, total is the state id with all unspecified states at 0
+
+        out.clearRetainingCapacity();
+
+        var last_omit: ?usize = null;
+        for (seen[0..self.states.len], 0..) |see, i| {
+            if (see) continue;
+            last_omit = i;
+        }
+
+        if (last_omit) |last| {
+            const lo = last + 1;
+            var counters: [16]u8 = @splat(0);
+            outer: while (true) {
+                for (seen[0..lo], counters[0..lo], weights[0..lo]) |see, a, w| {
+                    if (see) continue;
+                    try out.append(alloc, @intCast(total + a * w));
+                }
+
+                for (seen[0..lo], 0..) |see, i| {
+                    const st = state_common[self.states[i]];
+                    if (see) continue;
+
+                    counters[i] += 1;
+                    if (counters[i] >= st.numValues()) {
+                        if (i + 1 == lo) break :outer; //we have finished
+                        counters[i] = 0;
+                        continue;
+                    }
+                    break;
+                }
+            }
+        } else {
+            try out.append(alloc, @intCast(total));
+        }
+
+        return out.items;
     }
 };
 pub const BlocksJson = []Block;

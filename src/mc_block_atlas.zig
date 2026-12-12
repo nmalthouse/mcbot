@@ -4,10 +4,21 @@ const StringStorage = graph.StringStorage;
 const dreg = @import("data_reg.zig");
 const Vec3 = graph.za.Vec3;
 
+const Direction = enum {
+    up,
+    down,
+    north,
+    south,
+    east,
+    west,
+};
+
 const BlockModelJson = struct {
     const Face = struct {
         uv: [4]f32 = .{ 0, 0, 16, 16 },
         texture: []const u8,
+        cullface: ?Direction = null,
+        tintindex: i8 = -1,
     };
     const Element = struct {
         const Faces = struct {
@@ -25,6 +36,7 @@ const BlockModelJson = struct {
     parent: []const u8 = "",
     elements: []const Element = &.{},
     textures: std.json.Value = .{ .object = .empty },
+    ambientocclusion: bool = true,
 
     pub fn resolveTexture(self: *const BlockModelJson, texture: []const u8) ?[]const u8 {
         var tex_name = texture;
@@ -45,10 +57,13 @@ const BlockModelJson = struct {
 const BlockModel = struct {
     const BlockCube = struct {
         const Face = struct {
-            const blank_face = Face{ .atlas_index = std.math.maxInt(u16), .uv = @splat(0) };
+            const blank_face = Face{ .atlas_index = std.math.maxInt(u16), .uv = @splat(0), .cull_face = null };
             //max int indicates this face is null
             atlas_index: u16,
             uv: [4]f32,
+
+            cull_face: ?Direction,
+            tint: bool = false,
         };
         pos: Vec3,
         ext: Vec3,
@@ -57,6 +72,7 @@ const BlockModel = struct {
         faces: [6]Face,
     };
 
+    ambientocclusion: bool = true,
     cubes: []const BlockCube,
 
     pub fn deinit(self: *BlockModel, alloc: std.mem.Allocator) void {
@@ -80,7 +96,12 @@ const BlockModel = struct {
                     if (tex_name) |tex| {
                         const strip = stripMcBlockPrefix(tex);
                         if (png_map.get(strip)) |atlas_index| {
-                            cube.faces[i] = .{ .atlas_index = atlas_index, .uv = f.uv };
+                            cube.faces[i] = .{
+                                .atlas_index = atlas_index,
+                                .uv = f.uv,
+                                .cull_face = f.cullface,
+                                .tint = f.tintindex != -1,
+                            };
                         }
                     } else {
                         _ = debug_name;
@@ -91,6 +112,7 @@ const BlockModel = struct {
         }
 
         return .{
+            .ambientocclusion = jm.ambientocclusion,
             .cubes = cubes_,
         };
     }
@@ -239,6 +261,7 @@ pub const McAtlasBlock = struct {
     models: std.array_hash_map.String(BlockModel),
     entry_w: usize,
     entry_span: usize,
+    stateid_lut: std.ArrayList(u16),
 
     pub fn getTextureFromIdx(self: *const @This(), atlas_index: u16) graph.Rect {
         const atlas_id = if (atlas_index == left_out_sentinal) 0 else atlas_index;
@@ -249,6 +272,12 @@ pub const McAtlasBlock = struct {
             @as(f32, @floatFromInt(self.entry_w)),
             @as(f32, @floatFromInt(self.entry_w)),
         );
+    }
+
+    pub fn getModelFromState(self: *const @This(), stateid: u32) ?BlockModel {
+        const mod = self.stateid_lut.items[stateid];
+        if (mod == left_out_sentinal) return null;
+        return self.models.values()[mod];
     }
 
     pub fn getModel(self: *const @This(), block_id: u16) ?BlockModel {
@@ -282,6 +311,7 @@ pub const McAtlasBlock = struct {
         for (self.models.values()) |*mod|
             mod.deinit(alloc);
         self.models.deinit(alloc);
+        self.stateid_lut.deinit(alloc);
     }
 };
 
@@ -290,13 +320,13 @@ pub fn buildAtlasBlocks(
     io: std.Io,
     client_dir: std.Io.Dir,
     blocks: anytype,
+    state_list_common: anytype,
+    state_lut: anytype,
     strings: *StringStorage,
     debug_img_path: []const u8, //Relative to cwd
 ) !McAtlasBlock {
     //const ModelIndex = u16;
 
-    var scratch = std.ArrayList(u8).empty;
-    defer scratch.deinit(alloc);
     var garbage_arena = std.heap.ArenaAllocator.init(alloc);
     defer garbage_arena.deinit();
     //TODO this is slightly wrong
@@ -308,16 +338,6 @@ pub fn buildAtlasBlocks(
     //
     // list mapping block state id to:
     //      index of a model
-
-    {
-        const block_states_dir = try client_dir.openDir(io, "assets/minecraft/blockstates", .{ .iterate = true });
-        defer block_states_dir.close(io);
-
-        var it = block_states_dir.iterate();
-        while (try it.next(io)) |entry| {
-            _ = entry;
-        }
-    }
 
     const width = @as(u32, @intFromFloat(@ceil(@sqrt(@as(f32, @floatFromInt(blocks.len))))));
     const entry_w = 16;
@@ -417,18 +437,79 @@ pub fn buildAtlasBlocks(
         }
     }
 
-    for (blocks) |block| {
-        scratch.clearRetainingCapacity();
-        if (models.getIndex(block.name)) |mod| {
-            proto_map.items[block.id] = @intCast(mod);
-        } else {
-            //std.debug.print("no model for {s}\n", .{block.name});
+    const ModelIndex = u16;
+    var stateid_lut: std.ArrayList(ModelIndex) = .empty;
+    try stateid_lut.appendNTimes(alloc, std.math.maxInt(ModelIndex), state_lut.len);
+    const BlockStateVariantJson = struct {
+        model: []const u8,
+        uvlock: bool = false,
+        y: f32 = 0,
+        x: f32 = 0,
+        z: f32 = 0,
+    };
+
+    {
+        const block_states_dir = try client_dir.openDir(io, "assets/minecraft/blockstates", .{ .iterate = true });
+        defer block_states_dir.close(io);
+        var temp_ids = std.ArrayList(dreg.StateId).empty;
+        defer temp_ids.deinit(alloc);
+
+        for (blocks) |block| {
+            errdefer std.debug.print("block failed {s}\n", .{block.name});
+            if (models.getIndex(block.name)) |mod| {
+                proto_map.items[block.id] = @intCast(mod);
+            }
+
+            var aw = std.ArrayList(u8).empty;
+            try aw.print(garbage_arena.allocator(), "{s}.json", .{block.name});
+
+            const jslice = try block_states_dir.readFileAlloc(io, aw.items, alloc, .unlimited);
+            defer alloc.free(jslice);
+
+            const jb = std.json.parseFromSlice(struct {
+                variants: std.json.Value,
+            }, alloc, jslice, .{}) catch continue;
+            defer jb.deinit();
+            if (jb.value.variants != .object) return error.invalidJson;
+            const state_preds = jb.value.variants.object.keys();
+            const variants = jb.value.variants.object.values();
+            pred_loop: for (state_preds, variants) |pred, variant| {
+                const mod_id: ModelIndex = blk: switch (variant) {
+                    else => return error.invalidJson,
+                    .object => {
+                        const v = try std.json.parseFromValue(BlockStateVariantJson, alloc, variant, .{ .ignore_unknown_fields = true });
+                        defer v.deinit();
+
+                        const strip = stripMcBlockPrefix(v.value.model);
+                        if (models.getIndex(strip)) |mod| {
+                            break :blk @intCast(mod);
+                        }
+                        continue :pred_loop;
+                    },
+                    .array => |a| {
+                        for (a.items) |item| {
+                            const v = try std.json.parseFromValue(BlockStateVariantJson, alloc, item, .{ .ignore_unknown_fields = true });
+                            defer v.deinit();
+
+                            const strip = stripMcBlockPrefix(v.value.model);
+                            if (models.getIndex(strip)) |mod| {
+                                break :blk @intCast(mod);
+                            }
+                        }
+                        continue :pred_loop;
+                    },
+                };
+                const stateids = try block.getStateIdFromJsonString(state_list_common, pred, &temp_ids, alloc);
+                for (stateids) |sid| {
+                    stateid_lut.items[sid] = mod_id;
+                }
+            }
         }
-        //proto_map.items[block.id] = @as(u16, @intCast(atlas_index));
     }
 
     try atlas_bitmap.writeToPngFile(io, std.Io.Dir.cwd(), debug_img_path);
     return .{
+        .stateid_lut = stateid_lut,
         .texture = graph.Texture.initFromBitmap(atlas_bitmap, .{ .mag_filter = graph.gl.NEAREST }),
         .block_id_to_model = try proto_map.toOwnedSlice(alloc),
         .models = models,

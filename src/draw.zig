@@ -158,11 +158,21 @@ pub fn chunkRebuildThread(
                                         (cdata.getBlockLockOwned(V3i.new(x + 1, y, z)) orelse 0 == 0),
                                         (cdata.getBlockLockOwned(V3i.new(x - 1, y, z)) orelse 0 == 0),
                                     };
+                                    const ambient_default = [6]u32{
+                                        0xffffffff,
+                                        0x222222ff,
+                                        0x888888ff,
+                                        0x777777ff,
+                                        0x999999ff,
+                                        0x888888ff,
+                                    };
+                                    const biome_tint: [6]u32 = @splat(0x64b01bff);
 
-                                    if (mc_atlas.getModel(bid)) |model| {
+                                    if (mc_atlas.getModelFromState(block.block)) |model| {
                                         for (model.cubes) |bcube| {
                                             for (bcube.faces, occlusion, 0..) |face, vis, fii| {
-                                                if (!vis or face.atlas_index == std.math.maxInt(u16)) continue;
+                                                if (face.atlas_index == std.math.maxInt(u16)) continue;
+                                                if (!vis and face.cull_face != null) continue;
 
                                                 var tr = mc_atlas.getTextureFromIdx(face.atlas_index);
                                                 tr.x += face.uv[0];
@@ -170,7 +180,9 @@ pub fn chunkRebuildThread(
                                                 tr.w = face.uv[2] - face.uv[0];
                                                 tr.h = face.uv[3] - face.uv[1];
                                                 const un = graph.GL.normalizeTexRect(tr, @as(i32, @intCast(mc_atlas.texture.w)), @as(i32, @intCast(mc_atlas.texture.h)));
-                                                const uv = [4]f32{ un.x, un.y, un.x + un.w, un.y + un.h };
+                                                const uv = [4]f32{ un.x, un.y + un.h, un.x + un.w, un.y };
+
+                                                const col: [6]u32 = if (face.tint) biome_tint else if (model.ambientocclusion) ambient_default else @splat(0xffff_ffff);
 
                                                 try fake_cubes.cubeFace(
                                                     fx + bcube.pos.data[0],
@@ -181,6 +193,7 @@ pub fn chunkRebuildThread(
                                                     bcube.ext.data[2],
                                                     @fromBackingInt(@as(u3, @intCast(fii))),
                                                     uv,
+                                                    col,
                                                 );
                                             }
                                         }
@@ -283,7 +296,16 @@ pub fn drawThreadErr(alloc: std.mem.Allocator, world: *McWorld) !void {
     };
     defer client_dir.close(io);
 
-    var mc_atlas = try mcBlockAtlas.buildAtlasBlocks(alloc, io, client_dir, world.reg.blocks, &world.str_store, "debug/mc_atlas_new.png");
+    var mc_atlas = try mcBlockAtlas.buildAtlasBlocks(
+        alloc,
+        io,
+        client_dir,
+        world.reg.blocks,
+        world.reg.statelist.items,
+        world.reg.state_lut.items,
+        &world.str_store,
+        "debug/mc_atlas_new.png",
+    );
     //const mc_atlas = try mcBlockAtlas.buildAtlasGeneric(
     //    alloc,
     //    io,
@@ -398,6 +420,8 @@ pub fn drawThreadErr(alloc: std.mem.Allocator, world: *McWorld) !void {
         const dim_id = bot1.dimension_id;
         bot1.modify_mutex.unlock(io);
 
+        graph.gl.Enable(graph.gl.CULL_FACE);
+        graph.gl.CullFace(graph.gl.BACK);
         gctx.begin(0x467b8cff, win.screen_dimensions.toF());
         cubes.clear();
         win.pumpEvents(.poll);
@@ -577,6 +601,7 @@ pub fn drawThreadErr(alloc: std.mem.Allocator, world: *McWorld) !void {
         }
 
         { //Draw the chunks
+            graph.gl.Enable(graph.gl.BLEND);
             var it = vert_map.map.iterator();
             while (it.next()) |kv| {
                 var zit = kv.value_ptr.iterator();
@@ -919,15 +944,8 @@ pub const Cubes = struct {
 
     //face is 0-5
     //up down north south east west
-    pub fn cubeFace(self: *Self, fx: f32, fy: f32, fz: f32, sx: f32, sy: f32, sz: f32, face: enum { up, down, north, south, east, west }, uv: [4]f32) !void {
-        const cc = [6]u32{
-            0xffffffff,
-            0x222222ff,
-            0x888888ff,
-            0x777777ff,
-            0x999999ff,
-            0x888888ff,
-        };
+    pub fn cubeFace(self: *Self, fx: f32, fy: f32, fz: f32, sx: f32, sy: f32, sz: f32, face: enum { up, down, north, south, east, west }, uv: [4]f32, tint: [6]u32) !void {
+        const cc = tint;
         const ti = 0;
         const cb = cubeVert;
         const ind: u32 = @intCast(self.vertices.items.len);

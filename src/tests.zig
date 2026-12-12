@@ -38,6 +38,15 @@ pub fn main(init: std.process.Init) !void {
     const client_dir = try std.Io.Dir.openDirAbsolute(io, "/tmp/mcbot_client_jar", .{});
     defer client_dir.close(io);
     //this will crash because opengl is not init, but the debug png is written before that
-    var atlas = try mcblockatlas.buildAtlasBlocks(alloc, io, client_dir, ctx.reg.blocks, &ctx.str_store, "debug/fuck.png");
+    var atlas = try mcblockatlas.buildAtlasBlocks(
+        alloc,
+        io,
+        client_dir,
+        ctx.reg.blocks,
+        ctx.reg.statelist.items,
+        ctx.reg.state_lut.items,
+        &ctx.str_store,
+        "debug/fuck.png",
+    );
     atlas.deinit(alloc);
 }
