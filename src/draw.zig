@@ -247,6 +247,10 @@ pub fn drawThread(alloc: std.mem.Allocator, world: *McWorld) std.Io.Cancelable!v
     drawThreadErr(alloc, world) catch |err| {
         std.debug.print("draw died {t}\n", .{err});
 
+        if (@errorReturnTrace()) |errt| {
+            std.debug.dumpErrorReturnTrace(errt);
+        }
+
         return error.Canceled;
     };
 }

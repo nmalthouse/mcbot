@@ -425,30 +425,33 @@ pub fn buildAtlasBlocks(
         };
         defer model_resolve.deinit();
 
-        const debug_out = try std.Io.Dir.cwd().openDir(io, "/tmp/dump", .{});
-        defer debug_out.close(io);
+        const debug_out = undefined;
+        //const debug_out = try std.Io.Dir.cwd().openDir(io, "/tmp/dump", .{});
+        //defer debug_out.close(io);
 
         var it = block_model_dir.iterate();
         while (try it.next(io)) |entry| {
             const strip = std.mem.cutSuffix(u8, entry.name, ".json") orelse continue;
             const jm = try model_resolve.resolveModel(entry.name);
 
-            const out = try debug_out.createFile(io, entry.name, .{});
-            defer out.close(io);
+            if (false) {
+                const out = try debug_out.createFile(io, entry.name, .{});
+                defer out.close(io);
 
-            var out_buf: [1024]u8 = undefined;
-            var out_wr = out.writer(io, &out_buf);
+                var out_buf: [1024]u8 = undefined;
+                var out_wr = out.writer(io, &out_buf);
 
-            var jstr = std.json.Stringify{
-                .writer = &out_wr.interface,
-                .options = .{
-                    .whitespace = .indent_2,
-                },
-            };
+                var jstr = std.json.Stringify{
+                    .writer = &out_wr.interface,
+                    .options = .{
+                        .whitespace = .indent_2,
+                    },
+                };
 
-            try jstr.write(jm);
+                try jstr.write(jm);
 
-            try out_wr.flush();
+                try out_wr.flush();
+            }
 
             const newmodel = try BlockModel.initFromJson(alloc, jm, &png_to_atlas_index, strip);
 
