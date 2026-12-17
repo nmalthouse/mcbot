@@ -56,6 +56,13 @@ const BlockModelJson = struct {
         from: [3]f32,
         to: [3]f32,
         faces: Faces,
+
+        rotation: ?struct {
+            origin: [3]f32,
+            axis: enum { x, y, z },
+            angle: f32,
+            rescale: bool = false,
+        } = null,
     };
     parent: []const u8 = "",
     elements: []const Element = &.{},
@@ -91,6 +98,14 @@ const BakedTextureInfo = struct {
 };
 
 const BlockModelBaked = struct {
+    const norms = [6]graph.za.Vec3{
+        .new(0, 1, 0),
+        .new(0, 0, -1),
+        .new(1, 0, 0),
+        .new(0, -1, 0),
+        .new(0, 0, 1),
+        .new(-1, 0, 0),
+    };
     const CubeBaked = struct {
         const FaceBaked = struct {
             uvs: [4]graph.za.Vec2,
@@ -105,6 +120,14 @@ const BlockModelBaked = struct {
     ambientocclusion: bool = true,
     cubes: []CubeBaked,
 
+    fn normIndex(norm: Vec3) u8 {
+        for (&norms, 0..) |n, i| {
+            if (n.distance(norm) < 0.1)
+                return @intCast(i);
+        }
+        return 0;
+    }
+
     pub fn rotate(baked: *const @This(), rot: u8) void {
         if (rot == 0) return;
         const xf: f32 = @as(f32, @floatFromInt(rot >> 4 & 0b11)) * 90;
@@ -117,26 +140,27 @@ const BlockModelBaked = struct {
 
         const mat = zr.mul(yr.mul(xr));
         for (baked.cubes) |*cube| {
-            for (&cube.faces, cube.has) |*f, has| {
+            var faces_reorder = cube.faces;
+            var has_reorder: [6]bool = @splat(false);
+            for (&cube.faces, cube.has, &norms) |*f, has, norm| {
                 if (!has) continue;
                 for (&f.verts) |*v| {
                     v.* = mat.mulByVec3(v.sub(.set(0.5))).add(.set(0.5));
                 }
+                const new_norm = mat.mulByVec3(norm);
+                const new_index = normIndex(new_norm);
+                faces_reorder[new_index] = f.*;
+                has_reorder[new_index] = true;
             }
+
+            cube.faces = faces_reorder;
+            cube.has = has_reorder;
         }
     }
 
     pub fn draw(baked: *const @This(), occlusion: [6]u16, mc_atlas: *const McAtlasBlock, cubes: anytype, world_pos: Vec3, texinfo: BakedTextureInfo) !void {
         const ambient_default: [6]u32 = @splat(0xffff_ffff);
         const biome_tint: [6]u32 = @splat(0x64b01bff);
-        const norms = [6]graph.za.Vec3{
-            .new(0, 1, 0),
-            .new(0, 0, -1),
-            .new(1, 0, 0),
-            .new(0, -1, 0),
-            .new(0, 0, 1),
-            .new(-1, 0, 0),
-        };
         const tw: f32 = @floatFromInt(mc_atlas.texture.w);
         const th: f32 = @floatFromInt(mc_atlas.texture.h);
         var total_face_i: usize = 0;
@@ -185,8 +209,6 @@ const BlockModelBaked = struct {
                         .nz = norm.z(),
 
                         .color = col,
-                        //.color = tint[@backingInt(face)],
-                        .ti = 0,
                     };
                 }
             }

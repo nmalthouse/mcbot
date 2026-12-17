@@ -28,32 +28,6 @@ const Ctx = struct {
     }
 };
 
-fn vertToId(comptime vo: graph.za.Vec3) u8 {
-    const v = vo.round();
-    var num: u8 = 0;
-    for (v.data) |d| {
-        if (!(d == 0 or d == 1)) {
-            @compileError("broke");
-        }
-        num = num << 1;
-        num |= if (d > 0) 1 else 0;
-    }
-
-    //bit xyz
-    //    4 2 1
-    return switch (num) {
-        else => @compileError("broke"),
-        0 => 0,
-        4 => 1,
-        5 => 2,
-        1 => 3,
-        2 => 4,
-        6 => 5,
-        7 => 6,
-        3 => 7,
-    };
-}
-
 /// generate a lut:
 /// index given by encodeRotation(eulerAngles)
 pub fn main(init: std.process.Init) !void {

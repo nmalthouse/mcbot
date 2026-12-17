@@ -160,50 +160,11 @@ pub fn chunkRebuildThread(
                                         (cdata.getBlockLockOwned(V3i.new(x - 1, y, z)) orelse 0),
                                     };
                                     //const ambient_default = [6]u32{ 0xffffffff, 0x222222ff, 0x888888ff, 0x777777ff, 0x999999ff, 0x888888ff };
-                                    const ambient_default: [6]u32 = @splat(0xffff_ffff);
-                                    const biome_tint: [6]u32 = @splat(0x64b01bff);
-
-                                    const tw: f32 = @floatFromInt(mc_atlas.texture.w);
-                                    const th: f32 = @floatFromInt(mc_atlas.texture.h);
 
                                     if (mc_atlas.getModelFromState(block.block)) |model| {
                                         if (model[1].baked_index != std.math.maxInt(u16)) {
                                             const bake = &mc_atlas.baked.items[model[1].baked_index];
                                             try bake.draw(occlusion, mc_atlas, &fake_cubes, .new(fx, fy, fz), model[1].texinfo);
-                                        }
-
-                                        for (model[0].cubes) |bcube| {
-                                            const cubevert = mcBlockAtlas.cubeVerts(bcube.pos.add(.new(fx, fy, fz)), bcube.ext);
-                                            for (bcube.facesRotatedIndex(model[1]), occlusion, 0..) |f_i, vis, fii| {
-                                                const face = bcube.faces[f_i];
-                                                if (face.atlas_index == std.math.maxInt(u16)) continue;
-                                                const dir: mcBlockAtlas.Direction = @fromBackingInt(@intCast(fii));
-
-                                                if (mc_atlas.isOccluding(vis, dir)) continue;
-
-                                                //if (vis != 0) continue;
-
-                                                const tpp = mc_atlas.getTextureFromIdx(face.atlas_index).pos();
-                                                const tp = graph.za.Vec2.new(tpp.x, tpp.y);
-                                                var uv_pre = [4]graph.za.Vec2{
-                                                    tp.add(face.uvs[0]),
-                                                    tp.add(face.uvs[1]),
-                                                    tp.add(face.uvs[2]),
-                                                    tp.add(face.uvs[3]),
-                                                };
-                                                for (&uv_pre) |*uu| {
-                                                    uu.data[0] = uu.data[0] / tw;
-                                                    uu.data[1] = uu.data[1] / th;
-                                                }
-
-                                                const col: [6]u32 = if (face.tint) biome_tint else if (model[0].ambientocclusion) ambient_default else @splat(0xffff_ffff);
-
-                                                _ = col;
-                                                _ = cubevert;
-                                                if (true) {
-                                                    //try fake_cubes.cubeFaceNew(cubevert, dir, uv_pre, col);
-                                                }
-                                            }
                                         }
                                     }
                                 }
@@ -349,7 +310,7 @@ pub fn drawThreadErr(alloc: std.mem.Allocator, world: *McWorld) !void {
     var invtex2 = try graph.Texture.initFromImgFile(alloc, io, client_dir, "assets/minecraft/textures/gui/container/shulker_box.png", .{});
     defer invtex2.deinit();
 
-    var camera = graph.Camera3D{};
+    var camera = graph.Camera3D{ .fwd_back_kind = .planar };
     camera.near = 1.0 / 16.0;
     camera.far = 16 * 32;
 
@@ -833,14 +794,9 @@ pub const CubeVert = packed struct {
     nz: f32,
 
     color: u32,
-
-    tx: f32 = 0,
-    ty: f32 = 0,
-    tz: f32 = 0,
-    ti: u16,
 };
 
-pub fn cubeVert(x: f32, y: f32, z: f32, u: f32, v: f32, nx: f32, ny: f32, nz: f32, color: u32, tx: f32, ty: f32, tz: f32, ti: u16) CubeVert {
+pub fn cubeVert(x: f32, y: f32, z: f32, u: f32, v: f32, nx: f32, ny: f32, nz: f32, color: u32) CubeVert {
     return .{
         .x = x,
         .y = y,
@@ -854,10 +810,6 @@ pub fn cubeVert(x: f32, y: f32, z: f32, u: f32, v: f32, nx: f32, ny: f32, nz: f3
         .nz = nz,
 
         .color = color,
-        .tx = tx,
-        .ty = ty,
-        .tz = tz,
-        .ti = ti,
     };
 }
 
@@ -925,8 +877,8 @@ pub const Cubes = struct {
         GL.floatVertexAttrib(ret.vao, ret.vbo, 1, 2, CubeVert, "u"); //RGBA
         GL.floatVertexAttrib(ret.vao, ret.vbo, 2, 3, CubeVert, "nx"); //RGBA
         GL.intVertexAttrib(ret.vao, ret.vbo, 3, 1, CubeVert, "color", gl.UNSIGNED_INT);
-        GL.floatVertexAttrib(ret.vao, ret.vbo, 4, 3, CubeVert, "tx");
-        GL.intVertexAttrib(ret.vao, ret.vbo, 5, 1, CubeVert, "ti", gl.UNSIGNED_SHORT);
+        //GL.floatVertexAttrib(ret.vao, ret.vbo, 4, 3, CubeVert, "tx");
+        //GL.intVertexAttrib(ret.vao, ret.vbo, 5, 1, CubeVert, "ti", gl.UNSIGNED_SHORT);
 
         gl.BindVertexArray(ret.vao);
         GL.bufferData(gl.ARRAY_BUFFER, ret.vbo, CubeVert, ret.vertices.items);
@@ -1084,6 +1036,7 @@ pub const Cubes = struct {
         const nx = sx / tr.w * 512;
         const ny = sy / tr.h * 512;
         const nz = sz / tr.w * 512;
+        _ = ti;
 
         const uxx = (un.x + un.w) * nx;
         const uyy = (un.y + un.h) * ny;
@@ -1091,37 +1044,37 @@ pub const Cubes = struct {
         // zig fmt: off
     try self.vertices.appendSlice(self.alloc, &.{
         // front
-        cubeVert(px + sx, py + sy, pz, uxx, uyy, 0,0,-1, cc[0], 1,0,0,ti), //0
-        cubeVert(px + sx, py     , pz, uxx, un.y       , 0,0,-1, cc[0], 1,0,0,ti), //1
-        cubeVert(px     , py     , pz, un.x       , un.y       , 0,0,-1, cc[0], 1,0,0,ti), //2
-        cubeVert(px     , py + sy, pz, un.x       , uyy, 0,0,-1, cc[0], 1,0,0,ti), //3
+        cubeVert(px + sx, py + sy, pz, uxx, uyy, 0,0,-1, cc[0]), //0
+        cubeVert(px + sx, py     , pz, uxx, un.y       , 0,0,-1, cc[0]), //1
+        cubeVert(px     , py     , pz, un.x       , un.y       , 0,0,-1, cc[0]), //2
+        cubeVert(px     , py + sy, pz, un.x       , uyy, 0,0,-1, cc[0]), //3
 
         // back
-        cubeVert(px     , py + sy, pz + sz, un.x       , (un.y + un.h) * ny, 0,0,1, cc[1], 1,0,0,ti), //3
-        cubeVert(px     , py     , pz + sz, un.x       , un.y       , 0,0,1, cc[1], 1,0,0,ti), //2
-        cubeVert(px + sx, py     , pz + sz, (un.x + un.w) * nx, un.y       , 0,0,1, cc[1], 1,0,0,ti), //1
-        cubeVert(px + sx, py + sy, pz + sz, (un.x + un.w) * nx, (un.y + un.h) * ny, 0,0,1, cc[1], 1,0,0,ti), //0
+        cubeVert(px     , py + sy, pz + sz, un.x       , (un.y + un.h) * ny, 0,0,1, cc[1]), //3
+        cubeVert(px     , py     , pz + sz, un.x       , un.y       , 0,0,1, cc[1]), //2
+        cubeVert(px + sx, py     , pz + sz, (un.x + un.w) * nx, un.y       , 0,0,1, cc[1]), //1
+        cubeVert(px + sx, py + sy, pz + sz, (un.x + un.w) * nx, (un.y + un.h) * ny, 0,0,1, cc[1]), //0
 
 
-        cubeVert(px + sx, py, pz,      uxx,un.x, 0,-1,0,      cc[2], 1,0,0,ti),
-        cubeVert(px + sx, py, pz + sz, uxx,uzz,        0,-1,0,      cc[2], 1,0,0,ti),
-        cubeVert(px     , py, pz + sz, un.x,uzz,             0,-1,0,      cc[2], 1,0,0,ti),
-        cubeVert(px     , py, pz     , un.x,un.y + un.h,      0,-1,0,      cc[2], 1,0,0,ti),
+        cubeVert(px + sx, py, pz,      uxx,un.x, 0,-1,0,      cc[2]),
+        cubeVert(px + sx, py, pz + sz, uxx,uzz,        0,-1,0,      cc[2]),
+        cubeVert(px     , py, pz + sz, un.x,uzz,             0,-1,0,      cc[2]),
+        cubeVert(px     , py, pz     , un.x,un.y + un.h,      0,-1,0,      cc[2]),
 
-        cubeVert(px     , py + sy, pz     , un.x,un.y ,        0,1,0,   cc[3], 1,0,0,ti),
-        cubeVert(px     , py + sy, pz + sz, un.x,(un.y + un.w) * nz,               0,1,0,   cc[3], 1,0,0,ti),
-        cubeVert(px + sx, py + sy, pz + sz, (un.x + un.w) * nx,(un.y + un.w) * nz,        0,1,0,   cc[3], 1,0,0,ti),
-        cubeVert(px + sx, py + sy, pz, (un.x + un.w) * nx,   un.y  ,  0,1,0,   cc[3], 1,0,0,ti),
+        cubeVert(px     , py + sy, pz     , un.x,un.y ,        0,1,0,   cc[3]),
+        cubeVert(px     , py + sy, pz + sz, un.x,(un.y + un.w) * nz,               0,1,0,   cc[3]),
+        cubeVert(px + sx, py + sy, pz + sz, (un.x + un.w) * nx,(un.y + un.w) * nz,        0,1,0,   cc[3]),
+        cubeVert(px + sx, py + sy, pz, (un.x + un.w) * nx,   un.y  ,  0,1,0,   cc[3]),
 
-        cubeVert(px, py + sy, pz, un.x + un.w,un.y + un.h,   -1,0,0,   cc[4], 0,1,0,ti),
-        cubeVert(px, py , pz, un.x + un.w,un.y,              -1,0,0,   cc[4], 0,1,0,ti),
-        cubeVert(px, py , pz + sz, un.x,un.y,                -1,0,0,   cc[4], 0,1,0,ti),
-        cubeVert(px, py + sy , pz + sz, un.x,un.y + un.h,    -1,0,0,   cc[4], 0,1,0,ti),
+        cubeVert(px, py + sy, pz, un.x + un.w,un.y + un.h,   -1,0,0,   cc[4]),
+        cubeVert(px, py , pz, un.x + un.w,un.y,              -1,0,0,   cc[4]),
+        cubeVert(px, py , pz + sz, un.x,un.y,                -1,0,0,   cc[4]),
+        cubeVert(px, py + sy , pz + sz, un.x,un.y + un.h,    -1,0,0,   cc[4]),
 
-        cubeVert(px + sx, py + sy , pz + sz , un.x       ,  un.y + un.h,     1,0,0, cc[5], 0,-1,0,ti),
-        cubeVert(px + sx, py      , pz + sz , un.x       ,  un.y,            1,0,0, cc[5], 0,-1,0,ti),
-        cubeVert(px + sx, py      , pz      , un.x + un.w,  un.y,            1,0,0, cc[5], 0,-1,0,ti),
-        cubeVert(px + sx, py + sy , pz      , un.x + un.w,  un.y + un.h,     1,0,0, cc[5], 0,-1,0,ti),
+        cubeVert(px + sx, py + sy , pz + sz , un.x       ,  un.y + un.h,     1,0,0, cc[5]),
+        cubeVert(px + sx, py      , pz + sz , un.x       ,  un.y,            1,0,0, cc[5]),
+        cubeVert(px + sx, py      , pz      , un.x + un.w,  un.y,            1,0,0, cc[5]),
+        cubeVert(px + sx, py + sy , pz      , un.x + un.w,  un.y + un.h,     1,0,0, cc[5]),
 
 
     });
