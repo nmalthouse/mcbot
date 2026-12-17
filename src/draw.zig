@@ -159,19 +159,23 @@ pub fn chunkRebuildThread(
                                         (cdata.getBlockLockOwned(V3i.new(x, y, z + 1)) orelse 0),
                                         (cdata.getBlockLockOwned(V3i.new(x - 1, y, z)) orelse 0),
                                     };
-                                    const ambient_default = [6]u32{
-                                        0xffffffff,
-                                        0x222222ff,
-                                        0x888888ff,
-                                        0x777777ff,
-                                        0x999999ff,
-                                        0x888888ff,
-                                    };
+                                    //const ambient_default = [6]u32{ 0xffffffff, 0x222222ff, 0x888888ff, 0x777777ff, 0x999999ff, 0x888888ff };
+                                    const ambient_default: [6]u32 = @splat(0xffff_ffff);
                                     const biome_tint: [6]u32 = @splat(0x64b01bff);
 
+                                    const tw: f32 = @floatFromInt(mc_atlas.texture.w);
+                                    const th: f32 = @floatFromInt(mc_atlas.texture.h);
+
                                     if (mc_atlas.getModelFromState(block.block)) |model| {
-                                        for (model.cubes) |bcube| {
-                                            for (bcube.faces, occlusion, 0..) |face, vis, fii| {
+                                        if (model[1].baked_index != std.math.maxInt(u16)) {
+                                            const bake = &mc_atlas.baked.items[model[1].baked_index];
+                                            try bake.draw(occlusion, mc_atlas, &fake_cubes, .new(fx, fy, fz), model[1].texinfo);
+                                        }
+
+                                        for (model[0].cubes) |bcube| {
+                                            const cubevert = mcBlockAtlas.cubeVerts(bcube.pos.add(.new(fx, fy, fz)), bcube.ext);
+                                            for (bcube.facesRotatedIndex(model[1]), occlusion, 0..) |f_i, vis, fii| {
+                                                const face = bcube.faces[f_i];
                                                 if (face.atlas_index == std.math.maxInt(u16)) continue;
                                                 const dir: mcBlockAtlas.Direction = @fromBackingInt(@intCast(fii));
 
@@ -179,27 +183,26 @@ pub fn chunkRebuildThread(
 
                                                 //if (vis != 0) continue;
 
-                                                var tr = mc_atlas.getTextureFromIdx(face.atlas_index);
-                                                tr.x += face.uv[0];
-                                                tr.y += face.uv[1];
-                                                tr.w = face.uv[2] - face.uv[0];
-                                                tr.h = face.uv[3] - face.uv[1];
-                                                const un = graph.GL.normalizeTexRect(tr, @as(i32, @intCast(mc_atlas.texture.w)), @as(i32, @intCast(mc_atlas.texture.h)));
-                                                const uv = [4]f32{ un.x, un.y + un.h, un.x + un.w, un.y };
+                                                const tpp = mc_atlas.getTextureFromIdx(face.atlas_index).pos();
+                                                const tp = graph.za.Vec2.new(tpp.x, tpp.y);
+                                                var uv_pre = [4]graph.za.Vec2{
+                                                    tp.add(face.uvs[0]),
+                                                    tp.add(face.uvs[1]),
+                                                    tp.add(face.uvs[2]),
+                                                    tp.add(face.uvs[3]),
+                                                };
+                                                for (&uv_pre) |*uu| {
+                                                    uu.data[0] = uu.data[0] / tw;
+                                                    uu.data[1] = uu.data[1] / th;
+                                                }
 
-                                                const col: [6]u32 = if (face.tint) biome_tint else if (model.ambientocclusion) ambient_default else @splat(0xffff_ffff);
+                                                const col: [6]u32 = if (face.tint) biome_tint else if (model[0].ambientocclusion) ambient_default else @splat(0xffff_ffff);
 
-                                                try fake_cubes.cubeFace(
-                                                    fx + bcube.pos.data[0],
-                                                    fy + bcube.pos.data[1],
-                                                    fz + bcube.pos.data[2],
-                                                    bcube.ext.data[0],
-                                                    bcube.ext.data[1],
-                                                    bcube.ext.data[2],
-                                                    dir,
-                                                    uv,
-                                                    col,
-                                                );
+                                                _ = col;
+                                                _ = cubevert;
+                                                if (true) {
+                                                    //try fake_cubes.cubeFaceNew(cubevert, dir, uv_pre, col);
+                                                }
                                             }
                                         }
                                     }
@@ -816,6 +819,7 @@ fn drawTextCube(win: *graph.SDL.Window, gctx: *graph.ImmediateDrawingContext, cm
         gctx.text(spos, text, tp);
     }
 }
+
 pub const CubeVert = packed struct {
     x: f32,
     y: f32,
@@ -954,9 +958,58 @@ pub const Cubes = struct {
         );
     }
 
+    fn cubeFaceNew(self: *Self, verts: [8]graph.za.Vec3, face: mcBlockAtlas.Direction, uv: [4]graph.za.Vec2, tint: [6]u32) !void {
+        const ind: u32 = @intCast(self.vertices.items.len);
+        try self.indicies.appendSlice(self.alloc, &[6]u32{ ind + 0, ind + 1, ind + 3, ind + 1, ind + 2, ind + 3 });
+
+        const norms = [6]graph.za.Vec3{
+            .new(0, 1, 0),
+            .new(0, 0, -1),
+            .new(1, 0, 0),
+            .new(0, -1, 0),
+            .new(0, 0, 1),
+            .new(-1, 0, 0),
+        };
+
+        const vi = mcBlockAtlas.faceVerts(face);
+        const ui = mcBlockAtlas.faceUv(face);
+
+        const norm = norms[@backingInt(face)];
+
+        try self.vertices.resize(self.alloc, ind + 4);
+
+        for (vi, ui, self.vertices.items[ind..]) |vv, uu, *vert| {
+            vert.* = .{
+                .x = verts[vv].x(),
+                .y = verts[vv].y(),
+                .z = verts[vv].z(),
+                .u = uv[uu].x(),
+                .v = uv[uu].y(),
+
+                .nx = norm.x(),
+                .ny = norm.y(),
+                .nz = norm.z(),
+
+                .color = tint[@backingInt(face)],
+                .ti = 0,
+            };
+        }
+    }
+
     //face is 0-5
     //up down north south east west
-    pub fn cubeFace(self: *Self, fx: f32, fy: f32, fz: f32, sx: f32, sy: f32, sz: f32, face: mcBlockAtlas.Direction, uv: [4]f32, tint: [6]u32) !void {
+    pub fn cubeFace(
+        self: *Self,
+        fx: f32,
+        fy: f32,
+        fz: f32,
+        sx: f32,
+        sy: f32,
+        sz: f32,
+        face: mcBlockAtlas.Direction,
+        uv: [4]graph.za.Vec2,
+        tint: [6]u32,
+    ) !void {
         const cc = tint;
         const ti = 0;
         const cb = cubeVert;
@@ -964,56 +1017,58 @@ pub const Cubes = struct {
         try self.indicies.appendSlice(self.alloc, &[6]u32{ ind + 0, ind + 1, ind + 3, ind + 1, ind + 2, ind + 3 });
         const alloc = self.alloc;
         const new_verts = &self.vertices;
+        // zig fmt: off
         switch (face) {
             .up => {
                 try self.vertices.appendSlice(self.alloc, &.{
-                    cb(fx, fy + sy, fz, uv[0], uv[3], 0, 1, 0, cc[3], 1, 0, 0, ti),
-                    cb(fx, fy + sy, fz + sz, uv[0], uv[1], 0, 1, 0, cc[3], 1, 0, 0, ti),
-                    cb(fx + sx, fy + sy, fz + sz, uv[2], uv[1], 0, 1, 0, cc[3], 1, 0, 0, ti),
-                    cb(fx + sx, fy + sy, fz, uv[2], uv[3], 0, 1, 0, cc[3], 1, 0, 0, ti),
+                    cb(fx     , fy + sy, fz     , uv[0].x(), uv[0].y(), 0, 1, 0, cc[3], 1, 0, 0, ti),
+                    cb(fx     , fy + sy, fz + sz, uv[3].x(), uv[3].y(), 0, 1, 0, cc[3], 1, 0, 0, ti),
+                    cb(fx + sx, fy + sy, fz + sz, uv[2].x(), uv[2].y(), 0, 1, 0, cc[3], 1, 0, 0, ti),
+                    cb(fx + sx, fy + sy, fz     , uv[1].x(), uv[1].y(), 0, 1, 0, cc[3], 1, 0, 0, ti),
                 });
             },
             .down => {
                 try new_verts.appendSlice(alloc, &.{
-                    cb(fx + sx, fy, fz, uv[2], uv[3], 0, -1, 0, cc[2], 1, 0, 0, ti),
-                    cb(fx + sx, fy, fz + sz, uv[2], uv[1], 0, -1, 0, cc[2], 1, 0, 0, ti),
-                    cb(fx, fy, fz + sz, uv[0], uv[1], 0, -1, 0, cc[2], 1, 0, 0, ti),
-                    cb(fx, fy, fz, uv[0], uv[3], 0, -1, 0, cc[2], 1, 0, 0, ti),
+                    cb(fx + sx, fy, fz     , uv[0].x(), uv[0].y(), 0, -1, 0, cc[2], 1, 0, 0, ti),
+                    cb(fx + sx, fy, fz + sz, uv[1].x(), uv[1].y(), 0, -1, 0, cc[2], 1, 0, 0, ti),
+                    cb(fx     , fy, fz + sz, uv[2].x(), uv[2].y(), 0, -1, 0, cc[2], 1, 0, 0, ti),
+                    cb(fx     , fy, fz     , uv[3].x(), uv[3].y(), 0, -1, 0, cc[2], 1, 0, 0, ti),
                 });
             },
             .east => {
                 try new_verts.appendSlice(alloc, &.{
-                    cb(fx + sx, fy + sy, fz + sz, uv[0], uv[3], 1, 0, 0, cc[5], 0, -1, 0, ti),
-                    cb(fx + sx, fy, fz + sz, uv[0], uv[1], 1, 0, 0, cc[5], 0, -1, 0, ti),
-                    cb(fx + sx, fy, fz, uv[2], uv[1], 1, 0, 0, cc[5], 0, -1, 0, ti),
-                    cb(fx + sx, fy + sy, fz, uv[2], uv[3], 1, 0, 0, cc[5], 0, -1, 0, ti),
+                    cb(fx + sx, fy + sy, fz + sz, uv[1].x(), uv[1].y(), 1, 0, 0, cc[5], 0, -1, 0, ti),
+                    cb(fx + sx, fy     , fz + sz, uv[2].x(), uv[2].y(), 1, 0, 0, cc[5], 0, -1, 0, ti),
+                    cb(fx + sx, fy     , fz     , uv[3].x(), uv[3].y(), 1, 0, 0, cc[5], 0, -1, 0, ti),
+                    cb(fx + sx, fy + sy, fz     , uv[0].x(), uv[0].y(), 1, 0, 0, cc[5], 0, -1, 0, ti),
                 });
             },
             .west => {
                 try new_verts.appendSlice(alloc, &.{
-                    cb(fx, fy + sy, fz, uv[2], uv[3], -1, 0, 0, cc[4], 0, 1, 0, ti),
-                    cb(fx, fy, fz, uv[2], uv[1], -1, 0, 0, cc[4], 0, 1, 0, ti),
-                    cb(fx, fy, fz + sz, uv[0], uv[1], -1, 0, 0, cc[4], 0, 1, 0, ti),
-                    cb(fx, fy + sy, fz + sz, uv[0], uv[3], -1, 0, 0, cc[4], 0, 1, 0, ti),
+                    cb(fx, fy + sy, fz     , uv[1].x(), uv[1].y(), -1, 0, 0, cc[4], 0, 1, 0, ti),
+                    cb(fx, fy     , fz     , uv[2].x(), uv[2].y(), -1, 0, 0, cc[4], 0, 1, 0, ti),
+                    cb(fx, fy     , fz + sz, uv[3].x(), uv[3].y(), -1, 0, 0, cc[4], 0, 1, 0, ti),
+                    cb(fx, fy + sy, fz + sz, uv[0].x(), uv[0].y(), -1, 0, 0, cc[4], 0, 1, 0, ti),
                 });
             },
             .north => {
                 try new_verts.appendSlice(alloc, &.{
-                    cb(fx + sx, fy + sy, fz, uv[2], uv[3], 0, 0, -1, cc[0], 1, 0, 0, ti), //0
-                    cb(fx + sx, fy, fz, uv[2], uv[1], 0, 0, -1, cc[0], 1, 0, 0, ti), //1
-                    cb(fx, fy, fz, uv[0], uv[1], 0, 0, -1, cc[0], 1, 0, 0, ti), //2
-                    cb(fx, fy + sy, fz, uv[0], uv[3], 0, 0, -1, cc[0], 1, 0, 0, ti), //3
+                    cb(fx + sx, fy + sy, fz, uv[1].x(), uv[1].y(), 0, 0, -1, cc[0], 1, 0, 0, ti), //0
+                    cb(fx + sx, fy     , fz, uv[2].x(), uv[2].y(), 0, 0, -1, cc[0], 1, 0, 0, ti), //1
+                    cb(fx     , fy     , fz, uv[3].x(), uv[3].y(), 0, 0, -1, cc[0], 1, 0, 0, ti), //2
+                    cb(fx     , fy + sy, fz, uv[0].x(), uv[0].y(), 0, 0, -1, cc[0], 1, 0, 0, ti), //3
                 });
             },
             .south => {
                 try new_verts.appendSlice(alloc, &.{
-                    cb(fx, fy + sy, fz + sz, uv[0], uv[3], 0, 0, 1, cc[1], 1, 0, 0, ti), //3
-                    cb(fx, fy, fz + sz, uv[0], uv[1], 0, 0, 1, cc[1], 1, 0, 0, ti), //2
-                    cb(fx + sx, fy, fz + sz, uv[2], uv[1], 0, 0, 1, cc[1], 1, 0, 0, ti), //1
-                    cb(fx + sx, fy + sy, fz + sz, uv[2], uv[3], 0, 0, 1, cc[1], 1, 0, 0, ti), //0
+                    cb(fx     , fy + sy, fz + sz, uv[1].x(), uv[1].y(), 0, 0, 1, cc[1], 1, 0, 0, ti), //3
+                    cb(fx     , fy     , fz + sz, uv[2].x(), uv[2].y(), 0, 0, 1, cc[1], 1, 0, 0, ti), //2
+                    cb(fx + sx, fy     , fz + sz, uv[3].x(), uv[3].y(), 0, 0, 1, cc[1], 1, 0, 0, ti), //1
+                    cb(fx + sx, fy + sy, fz + sz, uv[0].x(), uv[0].y(), 0, 0, 1, cc[1], 1, 0, 0, ti), //0
                 });
             },
         }
+        // zig fmt: on
     }
 
     pub fn cube(self: *Self, px: f32, py: f32, pz: f32, sx: f32, sy: f32, sz: f32, tr: Rect, ti: u16) !void {
